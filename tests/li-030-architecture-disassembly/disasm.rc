@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: QPL-1.0
+# Copyright 2026 Dezota LLC
+#
+# Disassemble E502 and E50A in S/370 and again in z/Architecture.
+# The two architectures use these opcode slots for different instructions.
+
+r 200=E50200000000E50A00000000
+u R200.12
+archlvl z
+u R200.12
+quit
