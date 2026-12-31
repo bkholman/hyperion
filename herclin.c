@@ -86,11 +86,16 @@ static void fmhost_inspection_reply( const char* format, ... )
 
 #include "fmhost_device_inspection.h"
 #include "fmhost_rates.h"
+#include "fmhost_engine_info.h"
 #include "fmhost_dasd.h"
 #include "fmhost_storage_inspection.h"
 #include "fmhost_execution.h"
+#include "fmhost_cpu_control.h"
 #include "fmhost_disassembly.h"
 #include "fmhost_tape.h"
+#include "fmhost_operator_console.h"
+#include "fmhost_machine_registers.h"
+#include "fmhost_power_off.h"
 
 /* Managed MainOS terminals have a fresh VTAM session per connection. The
  * supervisor releases the display only after VTAM reports it inactive. */
@@ -443,17 +448,22 @@ int main( int argc, char* argv[] )
             {
                 fmhost_inspection_reply( FMHOST_PSW_PREFIX "READY\n"
                     FMHOST_PSW_PREFIX FMHOST_REG_FORMAT "\n"
+                    FMHOST_CPU_CONTROL_PREFIX "READY\n"
                     FMHOST_DEVICE_PREFIX "READY\n"
                     FMHOST_DEVICE_DETAIL_PREFIX "READY\n"
+                    FMHOST_DEVICE_PAGE_PREFIX "READY\n"
                     FMHOST_RATES_PREFIX "READY\n"
+                    FMHOST_RATES_PREFIX FMHOST_RATES_ENGINE "\n"
                     FMHOST_DASD_PREFIX "READY\n"
                     FMHOST_STORAGE_PREFIX "READY\n"
+                    FMHOST_MEASURED_STORAGE_PREFIX "READY\n"
                     FMHOST_DISASSEMBLY_PREFIX "READY\n"
                     FMHOST_EXECUTION_PREFIX "READY\n"
-                    FMHOST_TAPE_READY );
+                    FMHOST_OPERATOR_PREFIX "READY\n" FMHOST_TAPE_READY FMHOST_MACHINE_REGISTERS_READY FMHOST_POWER_OFF_READY );
                 fmhost_inspection_reply( "FMHOSTMACHINE1 %u %"PRIu64"\n",
                     (unsigned) sysblk.cpus, (uint64_t) sysblk.mainsize );
                 fmhost_exec_context_ready();
+                fmhost_engine_info_ready();
             }
             while (!hercules_has_exited)
             {
@@ -465,10 +475,12 @@ int main( int argc, char* argv[] )
                     break;
 
                 if (!(fmhost_inspection_enabled &&
-                      (fmhost_inspect_psw( cmdbuf ) || fmhost_inspect_devices( cmdbuf ) || fmhost_inspect_rates( cmdbuf ) ||
+                      (fmhost_inspect_psw( cmdbuf ) || fmhost_cpu_control( cmdbuf ) || fmhost_inspect_devices( cmdbuf ) || fmhost_inspect_rates( cmdbuf ) ||
                        fmhost_inspect_dasd( cmdbuf ) || fmhost_inspect_storage( cmdbuf ) ||
                        fmhost_inspect_disassembly( cmdbuf ) || fmhost_execute_debugger( cmdbuf ) ||
-                       fmhost_change_tape( cmdbuf ) || fmhost_vtam_terminal( cmdbuf, process_command ))))
+                       fmhost_inspect_machine_registers( cmdbuf ) || fmhost_power_off( cmdbuf ) ||
+                       fmhost_change_tape( cmdbuf ) || fmhost_operator_console( cmdbuf ) ||
+                       fmhost_vtam_terminal( cmdbuf, process_command ))))
                     process_command( cmdbuf );
 
                 kb_data_ready = false;

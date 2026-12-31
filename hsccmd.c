@@ -534,15 +534,18 @@ int maxrates_cmd(int argc, char *argv[],char *cmdline)
             since_midnight = (time_t)( ( ( current_tm->tm_hour  * 60 ) +
                                            current_tm->tm_min ) * 60   +
                                            current_tm->tm_sec );
+            OBTAIN_INTLOCK( NULL );
             curr_int_start_time = current_time - since_midnight;
-
             maxrates_rpt_intvl = 1440;
+            RELEASE_INTLOCK( NULL );
             WRMSG( HHC02204, "I", argv[0], "midnight" );
         }
         else if (CMD( argv[1], RESET, 5 ))
         {
+            OBTAIN_INTLOCK( NULL );
             curr_high_mips_rate = 0;
             curr_high_sios_rate = 0;
+            RELEASE_INTLOCK( NULL );
             WRMSG( HHC02268, "I", "Done!" );
             return 0;
         }
@@ -557,7 +560,9 @@ int maxrates_cmd(int argc, char *argv[],char *cmdline)
             else
             {
                 MSGBUF( buf, "%d minutes", interval);
+                OBTAIN_INTLOCK( NULL );
                 maxrates_rpt_intvl = interval;
+                RELEASE_INTLOCK( NULL );
                 WRMSG(HHC02204, "I", argv[0], buf );
             }
         }

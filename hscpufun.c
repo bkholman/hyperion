@@ -1008,13 +1008,14 @@ REGS *regs;
     {
         release_lock(&sysblk.cpulock[sysblk.pcpu]);
         WRMSG(HHC00816, "W", PTYPSTR(sysblk.pcpu), sysblk.pcpu, "online");
-        return 0;
+        return 1;
     }
     regs = sysblk.regs[sysblk.pcpu];
 
     /* Command is valid only when CPU is stopped */
     if (regs->cpustate != CPUSTATE_STOPPED)
     {
+        release_lock(&sysblk.cpulock[sysblk.pcpu]);
         WRMSG(HHC02224, "E");
         return -1;
     }

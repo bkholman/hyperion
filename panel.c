@@ -1476,10 +1476,32 @@ DLL_EXPORT time_t prev_int_start_time = 0;  // (start time of previous interval)
 
 DLL_EXPORT U32    maxrates_rpt_intvl  = DEF_MAXRATES_RPT_INTVL;
 
-DLL_EXPORT void update_maxrates_hwm()       // (update high-water-mark values)
+/* Called with the interrupt lock by either the timer or native panel.
+ * Host uses the line adapter, which never enters the full-screen panel. */
+static void initialize_maxrates_interval( time_t now )
 {
-    time_t  current_time = 0;
-    U32     elapsed_secs = 0;
+    struct tm local;
+
+    if (curr_int_start_time || now <= 0)
+        return;
+
+    curr_int_start_time = now;
+    if (maxrates_rpt_intvl == DEF_MAXRATES_RPT_INTVL)
+    {
+#if defined( _MSVC_ )
+        if (localtime_s( &local, &now ) == 0)
+#else
+        if (localtime_r( &now, &local ))
+#endif
+            curr_int_start_time -= (local.tm_hour * 60 + local.tm_min) * 60 + local.tm_sec;
+    }
+    prev_int_start_time = curr_int_start_time;
+}
+
+DLL_EXPORT void update_maxrates_hwm()
+{
+    const time_t current_time = time( NULL );
+    initialize_maxrates_interval( current_time );
 
     if (curr_high_mips_rate < sysblk.mipsrate)
         curr_high_mips_rate = sysblk.mipsrate;
@@ -1487,13 +1509,9 @@ DLL_EXPORT void update_maxrates_hwm()       // (update high-water-mark values)
     if (curr_high_sios_rate < sysblk.siosrate)
         curr_high_sios_rate = sysblk.siosrate;
 
-    // Save high water marks for current interval...
-
-    time( &current_time );
-
-    elapsed_secs = current_time - curr_int_start_time;
-
-    if ( elapsed_secs >= ( maxrates_rpt_intvl * 60 ) )
+    // Save high water marks for the completed interval.
+    if (curr_int_start_time > 0 && current_time >= curr_int_start_time &&
+        (U64)(current_time - curr_int_start_time) >= (U64)maxrates_rpt_intvl * 60)
     {
         prev_high_mips_rate = curr_high_mips_rate;
         prev_high_sios_rate = curr_high_sios_rate;
@@ -1821,23 +1839,9 @@ size_t  loopcount;                      /* Number of iterations done */
     /* Notify logger_thread we're in control */
     sysblk.panel_init = 1;
 
-    /* Initialize "maxrates" command reporting intervals */
-    if ( maxrates_rpt_intvl == 1440 )
-    {
-        time_t      current_time;
-        struct tm  *current_tm;
-        time_t      since_midnight = 0;
-        current_time = time( NULL );
-        current_tm   = localtime( &current_time );
-        since_midnight = (time_t)( ( ( current_tm->tm_hour  * 60 ) +
-                                       current_tm->tm_min ) * 60   +
-                                       current_tm->tm_sec );
-        curr_int_start_time = current_time - since_midnight;
-    }
-    else
-        curr_int_start_time = time( NULL );
-
-    prev_int_start_time = curr_int_start_time;
+    OBTAIN_INTLOCK( NULL );
+    initialize_maxrates_interval( time( NULL ));
+    RELEASE_INTLOCK( NULL );
 
     /* Process messages and commands */
     for (loopcount = 0; ; loopcount++)

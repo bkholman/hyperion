@@ -315,11 +315,13 @@ bool    txf_PPA;                        /* true == PPA assist needed */
 
             } /* end for(cpu) */
 
-            /* Total for ALL CPUs together */
+            /* Publish rates and high-water marks together. The timer has
+             * released the per-CPU locks before taking the interrupt lock. */
+            OBTAIN_INTLOCK( NULL );
             sysblk.mipsrate = total_mips;
             sysblk.siosrate = total_sios;
-
-            update_maxrates_hwm(); // (update high-water-mark values)
+            update_maxrates_hwm();
+            RELEASE_INTLOCK( NULL );
 
         } /* end if (intv_secs >= one_sec) */
 

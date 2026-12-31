@@ -138,6 +138,49 @@ static u_int find_slot ( U_LONG_PTR address ) {
     return (i);
 }
 
+/* The reviewed operator IPL calls this after reset acknowledged every CPU.
+   Socket handles and conversations belong to the former guest generation. */
+DLL_EXPORT void fmhost_tcpip_reset_for_ipl (void)
+{
+    u_int i;
+
+    if (tcpip_init_req)
+        return;
+
+    obtain_lock (&tcpip_lock);
+    for (i = 0; i < Ccom; ++i) {
+        selects_ptr select_state = Cselect [i];
+        if (Ccom_opn [i])
+            closesocket (Ccom_han [i]);
+
+        Ccom_han [i] = INVALID_SOCKET;
+        Ccom_opn [i] = 0;
+        Ccom_blk [i] = 1;
+        Cerr [i] = 0;
+        guest_local_port [i] = 0;
+        guest_peer_port [i] = 0;
+
+        if (select_state) {
+            free (select_state->ri);
+            free (select_state->wi);
+            free (select_state->ei);
+            free (select_state->ro);
+            free (select_state->wo);
+            free (select_state->eo);
+            free (select_state);
+            Cselect [i] = NULL;
+        }
+
+        /* Each occupied slot maps one unique heap allocation. */
+        if (map32[i] != (U_LONG_PTR)-1) {
+            free ((void*)map32[i]);
+            map32[i] = (U_LONG_PTR)-1;
+        }
+    }
+    CerrGen = 0;
+    release_lock (&tcpip_lock);
+}
+
 static void tcpip_init () {
     u_int  i;
 

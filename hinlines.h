@@ -205,7 +205,7 @@ static inline void synchronize_cpus( REGS* regs, const char* location )
     CPU_BITMAP mask = sysblk.started_mask;
 
     /* Deselect current processor and waiting processors from mask */
-    mask &= ~(sysblk.waiting_mask | HOSTREGS->cpubit);
+    mask &= ~(sysblk.waiting_mask | (regs ? HOSTREGS->cpubit : 0));
 
     /* Deselect processors at a syncpoint and count active processors
      */
@@ -247,7 +247,7 @@ static inline void synchronize_cpus( REGS* regs, const char* location )
         {
             hthread_wait_condition( &sysblk.all_synced_cond, &sysblk.intlock, location );
         }
-        sysblk.intowner  = HOSTREGS->cpuad;
+        sysblk.intowner  = regs ? HOSTREGS->cpuad : LOCK_OWNER_OTHER;
 
         sysblk.syncing   = false;
         hthread_broadcast_condition( &sysblk.sync_done_cond, location );

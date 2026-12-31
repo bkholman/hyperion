@@ -68,6 +68,34 @@ static INLINE void cpu_reset_instcount_and_cputime( REGS* regs )
 #ifndef _subsystem_reset_
 #define _subsystem_reset_
 
+DLL_EXPORT void fmhost_tcpip_reset_for_ipl (void);
+
+static TID fmhost_operator_ipl_thread;
+static void (*fmhost_operator_ipl_reset_terminals)(void);
+
+static int fmhost_reset_operator_ipl_sessions( void )
+{
+    CPU_BITMAP mask = sysblk.config_mask;
+    int cpu;
+
+    if (!fmhost_operator_ipl_reset_terminals ||
+        !equal_threads( fmhost_operator_ipl_thread, thread_id() ))
+        return 0;
+
+    /* Stock reset logs a timeout and can still return success. Do not close
+       live guest resources unless every configured processor has stopped. */
+    for (cpu = 0; mask; mask >>= 1, ++cpu)
+        if ((mask & 1) && (!sysblk.regs[cpu] || sysblk.regs[cpu]->cpustate != CPUSTATE_STOPPED))
+            return -1;
+
+    fmhost_tcpip_reset_for_ipl();
+    // Console walks devices in configuration-lock order. All CPUs are stopped.
+    RELEASE_INTLOCK( NULL );
+    fmhost_operator_ipl_reset_terminals();
+    OBTAIN_INTLOCK( NULL );
+    return 0;
+}
+
 static INLINE void subsystem_reset()
 {
     /* Perform subsystem reset
@@ -396,6 +424,8 @@ int ARCH_DEP( common_load_begin )( int cpu, int clear )
 
     if ((rc = ARCH_DEP( system_reset )( target_mode, clear, ipl, cpu )) != 0)
         return rc;
+    if (fmhost_reset_operator_ipl_sessions())
+        return -1;
 
     /* Save our captured-z/Arch-PSW if this is a Load-normal IPL
        since the initial_cpu_reset call cleared it to zero. */
@@ -855,6 +885,19 @@ int load_ipl( U16 lcss, U16 devnum, int cpu, int clear )
 
     return rc;
 }
+
+/* Called by Host's owner-reviewed operator path with the interrupt lock held. */
+DLL_EXPORT int fmhost_load_operator_ipl( U16 device, int cpu, void (*reset_terminals)(void) )
+{
+    int result;
+
+    fmhost_operator_ipl_thread = thread_id();
+    fmhost_operator_ipl_reset_terminals = reset_terminals;
+    result = load_ipl( 0, device, cpu, 0 );
+    fmhost_operator_ipl_reset_terminals = NULL;
+    return result;
+}
+
 
 /*-------------------------------------------------------------------*/
 /* initial_cpu_reset_all -- do initial_cpu_reset for every processor */
