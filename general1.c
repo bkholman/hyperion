@@ -3486,15 +3486,12 @@ DEF_INST(compare_logical_character_long)
 
         SET_GR_A( r1, regs, addr1 );
 
-        if ( regs->GR_LA24( r1+1 ) >= out_amt)
-             regs->GR_LA24( r1+1 ) -= out_amt;
-        else regs->GR_LA24( r1+1 ) = 0;
-
-        SET_GR_A( r2, regs, addr2 );
-
-        if ( regs->GR_LA24( r2+1 ) >= out_amt)
-             regs->GR_LA24( r2+1 ) -= out_amt;
-        else regs->GR_LA24( r2+1 ) = 0;
+        regs->GR_LA24( r1+1 ) -= out_amt;
+        if (r2 != r1)
+        {
+            SET_GR_A( r2, regs, addr2 );
+            regs->GR_LA24( r2+1 ) -= out_amt;
+        }
     }
 
     // Now compare the padded part, if needed
@@ -3543,6 +3540,14 @@ DEF_INST(compare_logical_character_long)
         ASSERT( total >= MAX_CPU_AMT );   // (sanity check)
         SET_PSW_IA_AND_MAYBE_IP( regs, PSW_IA_FROM_IP( regs, -REAL_ILC( regs )));
     }
+#if __GEN_ARCH == 370
+    else
+    {
+        /* Completion clears the high address byte even for empty operands. */
+        regs->GR_L( r1 ) &= AMASK24;
+        regs->GR_L( r2 ) &= AMASK24;
+    }
+#endif
 
     // Set the condition code and return
 
