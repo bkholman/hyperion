@@ -233,9 +233,6 @@ DISABLE_GCC_UNUSED_SET_WARNING
 #define NEG     1                       /* Negative value of sign    */
 #define UNNORMAL 0                      /* Without normalisation     */
 #define NORMAL  1                       /* With normalisation        */
-#define OVUNF   1                       /* Check for over/underflow  */
-#define NOOVUNF 0                       /* Leave exponent as is (for
-                                           multiply-add/subtrace)    */
 #define SIGEX   1                       /* Significance exception if
                                            result fraction is zero   */
 #define NOSIGEX 0                       /* Do not raise significance
@@ -525,7 +522,7 @@ static inline void store_ef( EXTENDED_FLOAT *fl, U64 *fpr1, U64 *fpr2 )
 static inline void ARCH_DEP(store_ef_unnorm_hi)( EXTENDED_FLOAT *fl, U64 *fpr )
 {
     *fpr = ((U64)fl->sign << 63)
-         | ((U64)fl->expo << 56)
+         | ((U64)(fl->expo & 0x7F) << 56)
          | (fl->ms_fract << 8)
          | (fl->ls_fract >> 56);
 
@@ -1933,6 +1930,26 @@ static int mul_sf_to_lf( SHORT_FLOAT *fl, SHORT_FLOAT *mul_fl,
 } /* end function mul_sf_to_lf */
 
 
+/* Multiply two 56-bit fractions without truncation or exponent checks. */
+static void ARCH_DEP(multiply_lf_fraction)(const LONG_FLOAT *fl,
+    const LONG_FLOAT *mul_fl, EXTENDED_FLOAT *result_fl)
+{
+    U64 wk;
+
+    wk = (fl->long_fract & 0x00000000FFFFFFFFULL) * (mul_fl->long_fract & 0x00000000FFFFFFFFULL);
+    result_fl->ls_fract = wk & 0x00000000FFFFFFFFULL;
+
+    wk >>= 32;
+    wk += ((fl->long_fract & 0x00000000FFFFFFFFULL) * (mul_fl->long_fract >> 32));
+    wk += ((fl->long_fract >> 32) * (mul_fl->long_fract & 0x00000000FFFFFFFFULL));
+    result_fl->ls_fract |= wk << 32;
+
+    result_fl->ms_fract = (wk >> 32) + ((fl->long_fract >> 32) * (mul_fl->long_fract >> 32));
+
+    result_fl->expo = fl->expo + mul_fl->expo - 64;
+    result_fl->sign = fl->sign ^ mul_fl->sign;
+}
+
 /*-------------------------------------------------------------------*/
 /* Multiply long float to extended float                             */
 /*                                                                   */
@@ -1947,37 +1964,14 @@ static int mul_sf_to_lf( SHORT_FLOAT *fl, SHORT_FLOAT *mul_fl,
 static int mul_lf_to_ef( LONG_FLOAT *fl, LONG_FLOAT *mul_fl,
     EXTENDED_FLOAT *result_fl, REGS *regs )
 {
-U64     wk;
-
     if (fl->long_fract
     && mul_fl->long_fract) {
         /* normalize operands */
         normal_lf( fl );
         normal_lf( mul_fl );
 
-        /* multiply fracts by sum of partial multiplications */
-        wk = (fl->long_fract & 0x00000000FFFFFFFFULL) * (mul_fl->long_fract & 0x00000000FFFFFFFFULL);
-        result_fl->ls_fract = wk & 0x00000000FFFFFFFFULL;
-
-        wk >>= 32;
-        wk += ((fl->long_fract & 0x00000000FFFFFFFFULL) * (mul_fl->long_fract >> 32));
-        wk += ((fl->long_fract >> 32) * (mul_fl->long_fract & 0x00000000FFFFFFFFULL));
-        result_fl->ls_fract |= wk << 32;
-
-        result_fl->ms_fract = (wk >> 32) + ((fl->long_fract >> 32) * (mul_fl->long_fract >> 32));
-
-        /* normalize result and compute expo */
-        if (result_fl->ms_fract & 0x0000F00000000000ULL) {
-            result_fl->expo = fl->expo + mul_fl->expo - 64;
-        } else {
-            result_fl->ms_fract = (result_fl->ms_fract << 4)
-                                | (result_fl->ls_fract >> 60);
-            result_fl->ls_fract <<= 4;
-            result_fl->expo = fl->expo + mul_fl->expo - 65;
-        }
-
-        /* determine sign */
-        result_fl->sign = (fl->sign == mul_fl->sign) ? POS : NEG;
+        ARCH_DEP(multiply_lf_fraction)(fl, mul_fl, result_fl);
+        normal_ef(result_fl);
 
         /* handle overflow and underflow */
         return( over_under_flow_ef(result_fl, regs) );
@@ -1994,21 +1988,19 @@ U64     wk;
 } /* end function mul_lf_to_ef */
 
 
-#if defined(FEATURE_HFP_EXTENSIONS) \
- || defined(FEATURE_020_HFP_MULT_ADD_SUB_FACILITY)
+#if defined(FEATURE_HFP_EXTENSIONS)
 /*-------------------------------------------------------------------*/
 /* Multiply short float                                              */
 /*                                                                   */
 /* Input:                                                            */
 /*      fl      Multiplicand short float                             */
 /*      mul_fl  Multiplicator short float                            */
-/*      ovunf   Handle overflow/underflow if true                    */
 /*      regs    CPU register context                                 */
 /* Value:                                                            */
 /*              exeption                                             */
 /*-------------------------------------------------------------------*/
 static int mul_sf( SHORT_FLOAT *fl, SHORT_FLOAT *mul_fl,
-    BYTE ovunf, REGS *regs )
+    REGS *regs )
 {
 U64     wk;
 
@@ -2033,12 +2025,7 @@ U64     wk;
         /* determine sign */
         fl->sign = (fl->sign == mul_fl->sign) ? POS : NEG;
 
-        /* handle overflow and underflow if required */
-        if (ovunf == OVUNF)
-            return( over_under_flow_sf(fl, regs) );
-
-        /* otherwise leave exponent as is */
-        return(0);
+        return over_under_flow_sf(fl, regs);
     } else {
         /* set true 0 */
 
@@ -2049,7 +2036,7 @@ U64     wk;
     }
 
 } /* end function mul_sf */
-#endif /*FEATURE_HFP_EXTENSIONS || FEATURE_020_HFP_MULT_ADD_SUB_FACILITY*/
+#endif /* defined(FEATURE_HFP_EXTENSIONS) */
 
 
 /*-------------------------------------------------------------------*/
@@ -2058,13 +2045,12 @@ U64     wk;
 /* Input:                                                            */
 /*      fl      Multiplicand long float                              */
 /*      mul_fl  Multiplicator long float                             */
-/*      ovunf   Handle overflow/underflow if true                    */
 /*      regs    CPU register context                                 */
 /* Value:                                                            */
 /*              exeption                                             */
 /*-------------------------------------------------------------------*/
 static int mul_lf( LONG_FLOAT *fl, LONG_FLOAT *mul_fl,
-    BYTE ovunf, REGS *regs )
+    REGS *regs )
 {
 U64     wk;
 U32     v;
@@ -2098,12 +2084,7 @@ U32     v;
         /* determine sign */
         fl->sign = (fl->sign == mul_fl->sign) ? POS : NEG;
 
-        /* handle overflow and underflow if required */
-        if (ovunf == OVUNF)
-            return( over_under_flow_lf(fl, regs) );
-
-        /* otherwise leave exponent as is */
-        return(0);
+        return over_under_flow_lf(fl, regs);
     } else {
         /* set true 0 */
 
@@ -2982,43 +2963,6 @@ int     i;
 
 #if defined(FEATURE_023_HFP_UNNORM_EXT_FACILITY)
 /*-------------------------------------------------------------------*/
-/* Multiply long float to extended float unnormalized                */
-/*                                                                   */
-/* Input:                                                            */
-/*      fl         Multiplicand long float                           */
-/*      mul_fl     Multiplicator long float                          */
-/*      result_fl  Intermediate extended float result                */
-/*      regs       CPU register context                              */
-/* Value:                                                            */
-/*      none                                                         */
-/*-------------------------------------------------------------------*/
-static void ARCH_DEP(mul_lf_to_ef_unnorm)(
-                     LONG_FLOAT *fl, LONG_FLOAT *mul_fl,
-                     EXTENDED_FLOAT *result_fl )
-{
-U64     wk;
-
-    /* multiply fracts by sum of partial multiplications */
-    wk = (fl->long_fract & 0x00000000FFFFFFFFULL) * (mul_fl->long_fract & 0x00000000FFFFFFFFULL);
-    result_fl->ls_fract = wk & 0x00000000FFFFFFFFULL;
-
-    wk >>= 32;
-    wk += ((fl->long_fract & 0x00000000FFFFFFFFULL) * (mul_fl->long_fract >> 32));
-    wk += ((fl->long_fract >> 32) * (mul_fl->long_fract & 0x00000000FFFFFFFFULL));
-    result_fl->ls_fract |= wk << 32;
-
-    result_fl->ms_fract = (wk >> 32) + ((fl->long_fract >> 32) * (mul_fl->long_fract >> 32));
-
-    /* compute expo */
-    result_fl->expo = fl->expo + mul_fl->expo - 64;
-
-    /* determine sign */
-    result_fl->sign = (fl->sign == mul_fl->sign) ? POS : NEG;
-
-} /* end function mul_lf_to_ef_unnorm */
-
-
-/*-------------------------------------------------------------------*/
 /* Add extended float unnormalized                                   */
 /* Note: This addition is specific to MULTIPLY AND ADD UNNORMALIZED  */
 /*       set of instructions                                         */
@@ -3086,7 +3030,7 @@ int  xdigit;                       /* digit lost by addend shifting */
                break;
             }
 
-            /* shift addend fraction right until characteristics are equal */
+            /* Shift the addend left until characteristics are equal. */
             shift_left4_U128(add_fl->ms_fract, add_fl->ls_fract, xdigit);
             ldigits |= xdigit;
             add_fl->expo -= 1;
@@ -3108,21 +3052,20 @@ int  xdigit;                       /* digit lost by addend shifting */
         add_U128(result_fl->ms_fract, result_fl->ls_fract,
                  add_fl->ms_fract, add_fl->ls_fract);
 
-        /* Recognize any overflow of left hand digits */
-        ldigits |= result_fl->ms_fract >> 48;
-
-        /* Remove them from the result */
-        result_fl->ms_fract &= 0x0000FFFFFFFFFFFFULL;
-
         /* result sign already set to product sign */
     }
     else
     {   /* signs unequal, subtract the larger fraction from the smaller */
         /* result has sign of the larger fraction                       */
 
-        if ( (prod_fl->ms_fract > add_fl->ms_fract)
-          || ((prod_fl->ms_fract == add_fl->ms_fract) &&
-              (prod_fl->ls_fract >= add_fl->ls_fract)) )
+        /* A nonzero digit discarded on the left makes the addend
+           larger than the entire product. A discarded right digit
+           breaks a tie between the retained magnitudes. */
+        if ( !ldigits &&
+             ( (prod_fl->ms_fract > add_fl->ms_fract)
+            || ((prod_fl->ms_fract == add_fl->ms_fract) &&
+                ( (prod_fl->ls_fract > add_fl->ls_fract)
+               || ((prod_fl->ls_fract == add_fl->ls_fract) && !rdigits))) ) )
         /* product fraction larger than or equal to addend fraction */
 
         {  /* subtract addend fraction from product fraction */
@@ -3179,6 +3122,11 @@ int  xdigit;                       /* digit lost by addend shifting */
 
     /* result exponent always the same as the product */
     result_fl->expo = prod_fl->expo;
+
+    /* Retain the low 112 bits of the magnitude. Digits above the
+       retained fraction still distinguish signed zero from true zero. */
+    ldigits |= result_fl->ms_fract >> 48;
+    result_fl->ms_fract &= 0x0000FFFFFFFFFFFFULL;
 
     /* Step 3 - If fraction is TRULY zero, sign is set to positive */
     if ( (!result_fl->ms_fract) && (!result_fl->ls_fract) &&
@@ -3342,7 +3290,7 @@ int     pgm_check;
     get_lf(&fl, &regs->FPR_L(r2));
 
     /* Rounding */
-    fl.long_fract += ((regs->FPR_L(r2 + 2) >> 56) & 1);
+    fl.long_fract += ((regs->FPR_L(r2 + 2) >> 55) & 1);
 
     /* Handle overflow */
     if (fl.long_fract & 0x0F00000000000000ULL) {
@@ -3421,7 +3369,7 @@ int     pgm_check;
     pgm_check = mul_lf_to_ef(&fl, &mul_fl, &result_fl, regs);
 
     /* Back to register */
-    store_ef(&result_fl, &regs->FPR_L(r1), &regs->FPR_L(r1)+2);
+    store_ef(&result_fl, &regs->FPR_L(r1), &regs->FPR_L(r1+2));
 
     /* Program check ? */
     if (pgm_check) {
@@ -3573,7 +3521,7 @@ int     pgm_check;
     get_lf(&mul_fl, &regs->FPR_L(r2));
 
     /* multiply long */
-    pgm_check = mul_lf(&fl, &mul_fl, OVUNF, regs);
+    pgm_check = mul_lf(&fl, &mul_fl, regs);
 
     /* Back to register */
     store_lf(&fl, &regs->FPR_L(r1));
@@ -4444,7 +4392,7 @@ int     pgm_check;
     vfetch_lf(&mul_fl, effective_addr2, b2, regs );
 
     /* multiply long */
-    pgm_check = mul_lf(&fl, &mul_fl, OVUNF, regs);
+    pgm_check = mul_lf(&fl, &mul_fl, regs);
 
     /* Back to register */
     store_lf(&fl, &regs->FPR_L(r1));
@@ -5045,6 +4993,7 @@ int     r1, r2;                         /* Values of R fields        */
 DEF_INST(load_lengthened_float_short_to_ext_reg)
 {
 int     r1, r2;                         /* Values of R fields        */
+U64     source;
 
     RRE(inst, regs, r1, r2);
 
@@ -5052,16 +5001,14 @@ int     r1, r2;                         /* Values of R fields        */
     HFPODD_CHECK(r1, regs);
     HFPREG_CHECK(r2, regs);
 
-    if (regs->FPR_S(r2) & 0x00FFFFFF) {
-        /* Copy bits 0-31 of register and zero bits 32-63 */
-        regs->FPR_L(r1) = ((U64)regs->FPR_S(r2) << 32);
-
-        /* Low order register */
-        regs->FPR_L(r1+2) = ((U64)(regs->FPR_S(r2) & 0x80000000) << 32)
-                          | ((regs->FPR_S(r2) - 0x0E00000000000000ULL) & 0x7F00000000000000ULL);
+    source = (U64)regs->FPR_S(r2) << 32;
+    if (source & 0x00FFFFFFFFFFFFFFULL) {
+        regs->FPR_L(r1) = source;
+        regs->FPR_L(r1+2) = (source & 0x8000000000000000ULL)
+                          | ((source - 0x0E00000000000000ULL) & 0x7F00000000000000ULL);
     } else {
-        /* true zero with sign */
-        regs->FPR_L(r1) = ((U64)(regs->FPR_S(r2) & 0x80000000) << 32);
+        /* True zero with sign */
+        regs->FPR_L(r1) = source & 0x8000000000000000ULL;
         regs->FPR_L(r1+2) = regs->FPR_L(r1);
     }
 }
@@ -5200,7 +5147,7 @@ int     pgm_check;
     get_sf(&mul_fl, &regs->FPR_S(r2));
 
     /* multiply short to long */
-    pgm_check = mul_sf(&fl, &mul_fl, OVUNF, regs);
+    pgm_check = mul_sf(&fl, &mul_fl, regs);
 
     /* Back to register */
     store_sf(&fl, &regs->FPR_S(r1));
@@ -6974,7 +6921,7 @@ int     pgm_check;
     vfetch_sf(&mul_fl, effective_addr2, b2, regs );
 
     /* multiply short to long */
-    pgm_check = mul_sf(&fl, &mul_fl, OVUNF, regs);
+    pgm_check = mul_sf(&fl, &mul_fl, regs);
 
     /* Back to register */
     store_sf(&fl, &regs->FPR_S(r1));
@@ -7064,6 +7011,127 @@ int     r1, r2;                         /* Values of R fields        */
 
 
 #if defined(FEATURE_020_HFP_MULT_ADD_SUB_FACILITY)
+/* Form the full product and sum, with three guard hex digits to
+   represent a borrow from a distant operand before final truncation. */
+static EXTENDED_FLOAT ARCH_DEP(fused_hfp)(const LONG_FLOAT *addend,
+    const LONG_FLOAT *multiplicand, const LONG_FLOAT *multiplier)
+{
+    EXTENDED_FLOAT product, add, *larger, *smaller;
+    int gap, digit, discarded = 0;
+
+    ARCH_DEP(multiply_lf_fraction)(multiplicand, multiplier, &product);
+    add.ms_fract = addend->long_fract >> 8;
+    add.ls_fract = addend->long_fract << 56;
+    add.sign = addend->sign;
+    add.expo = addend->expo;
+    normal_ef(&product);
+    normal_ef(&add);
+
+    if (!(product.ms_fract || product.ls_fract))
+        return add;
+    if (!(add.ms_fract || add.ls_fract))
+        return product;
+
+    larger = &product;
+    smaller = &add;
+    if (add.expo > product.expo
+        || (add.expo == product.expo
+            && (add.ms_fract > product.ms_fract
+                || (add.ms_fract == product.ms_fract
+                    && add.ls_fract > product.ls_fract))))
+    {
+        larger = &add;
+        smaller = &product;
+    }
+
+    larger->ms_fract = (larger->ms_fract << 12) | (larger->ls_fract >> 52);
+    larger->ls_fract <<= 12;
+    smaller->ms_fract = (smaller->ms_fract << 12) | (smaller->ls_fract >> 52);
+    smaller->ls_fract <<= 12;
+
+    gap = larger->expo - smaller->expo;
+    while (gap-- > 0 && (smaller->ms_fract || smaller->ls_fract))
+    {
+        shift_right4_U128(smaller->ms_fract, smaller->ls_fract, digit);
+        discarded |= digit;
+    }
+
+    if (larger->sign == smaller->sign)
+    {
+        add_U128(larger->ms_fract, larger->ls_fract,
+                 smaller->ms_fract, smaller->ls_fract);
+    }
+    else
+    {
+        sub_U128(larger->ms_fract, larger->ls_fract,
+                 smaller->ms_fract, smaller->ls_fract);
+        if (discarded)
+        {
+            /* A nonzero tail borrows through the retained low digits.
+               Such a gap limits left normalization to one hex digit,
+               so the remaining tail cannot enter the final fraction. */
+            sub_U128(larger->ms_fract, larger->ls_fract, (U64)0, (U64)1);
+        }
+    }
+
+    if (larger->ms_fract >> 60)
+    {
+        shift_right4_U128(larger->ms_fract, larger->ls_fract, digit);
+        larger->expo++;
+    }
+    else if (!(larger->ms_fract || larger->ls_fract))
+    {
+        larger->expo = 0;
+        larger->sign = POS;
+    }
+    else
+    {
+        while (!(larger->ms_fract & 0x0F00000000000000ULL))
+        {
+            shift_left4_U128(larger->ms_fract, larger->ls_fract, digit);
+            larger->expo--;
+        }
+    }
+
+    larger->ls_fract = (larger->ls_fract >> 12) | (larger->ms_fract << 52);
+    larger->ms_fract >>= 12;
+    return *larger;
+}
+
+static int ARCH_DEP(fused_lf)(LONG_FLOAT *addend, const LONG_FLOAT *multiplicand,
+    const LONG_FLOAT *multiplier, REGS *regs)
+{
+    EXTENDED_FLOAT result = ARCH_DEP(fused_hfp)(addend, multiplicand, multiplier);
+
+    addend->long_fract = (result.ms_fract << 8) | (result.ls_fract >> 56);
+    addend->sign = result.sign;
+    addend->expo = result.expo;
+    return over_under_flow_lf(addend, regs);
+}
+
+static int ARCH_DEP(fused_sf)(SHORT_FLOAT *addend, const SHORT_FLOAT *multiplicand,
+    const SHORT_FLOAT *multiplier, REGS *regs)
+{
+    LONG_FLOAT a, b, c;
+    EXTENDED_FLOAT result;
+
+    a.long_fract = (U64)addend->short_fract << 32;
+    a.sign = addend->sign;
+    a.expo = addend->expo;
+    b.long_fract = (U64)multiplicand->short_fract << 32;
+    b.sign = multiplicand->sign;
+    b.expo = multiplicand->expo;
+    c.long_fract = (U64)multiplier->short_fract << 32;
+    c.sign = multiplier->sign;
+    c.expo = multiplier->expo;
+
+    result = ARCH_DEP(fused_hfp)(&a, &b, &c);
+    addend->short_fract = (U32)(result.ms_fract >> 24);
+    addend->sign = result.sign;
+    addend->expo = result.expo;
+    return over_under_flow_sf(addend, regs);
+}
+
 /*-------------------------------------------------------------------*/
 /* B32E MAER  - Multiply and Add Floating Point Short Register [RRD] */
 /*-------------------------------------------------------------------*/
@@ -7084,11 +7152,7 @@ int     pgm_check;
     get_sf(&fl2, &regs->FPR_S(r2));
     get_sf(&fl3, &regs->FPR_S(r3));
 
-    /* Multiply third and second operands */
-    mul_sf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Add the first operand with normalization */
-    pgm_check = add_sf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    pgm_check = ARCH_DEP(fused_sf)(&fl1, &fl2, &fl3, regs);
 
     /* Store result back to first operand register */
     store_sf(&fl1, &regs->FPR_S(r1));
@@ -7121,14 +7185,9 @@ int     pgm_check;
     get_sf(&fl2, &regs->FPR_S(r2));
     get_sf(&fl3, &regs->FPR_S(r3));
 
-    /* Multiply third and second operands */
-    mul_sf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Invert the sign of the first operand */
-    fl1.sign = ! (fl1.sign);
-
-    /* Subtract the first operand with normalization */
-    pgm_check = add_sf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    /* Subtract the first operand from the product. */
+    fl1.sign = !fl1.sign;
+    pgm_check = ARCH_DEP(fused_sf)(&fl1, &fl2, &fl3, regs);
 
     /* Store result back to first operand register */
     store_sf(&fl1, &regs->FPR_S(r1));
@@ -7161,11 +7220,7 @@ int     pgm_check;
     get_lf(&fl2, &regs->FPR_L(r2));
     get_lf(&fl3, &regs->FPR_L(r3));
 
-    /* Multiply long third and second operands */
-    mul_lf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Add the first operand with normalization */
-    pgm_check = add_lf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    pgm_check = ARCH_DEP(fused_lf)(&fl1, &fl2, &fl3, regs);
 
     /* Store result back to first operand register */
     store_lf(&fl1, &regs->FPR_L(r1));
@@ -7198,14 +7253,9 @@ int     pgm_check;
     get_lf(&fl2, &regs->FPR_L(r2));
     get_lf(&fl3, &regs->FPR_L(r3));
 
-    /* Multiply long third and second operands */
-    mul_lf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Invert the sign of the first operand */
-    fl1.sign = ! (fl1.sign);
-
-    /* Subtract the first operand with normalization */
-    pgm_check = add_lf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    /* Subtract the first operand from the product. */
+    fl1.sign = !fl1.sign;
+    pgm_check = ARCH_DEP(fused_lf)(&fl1, &fl2, &fl3, regs);
 
     /* Store result back to first operand register */
     store_lf(&fl1, &regs->FPR_L(r1));
@@ -7241,11 +7291,7 @@ int     pgm_check;
     vfetch_sf(&fl2, effective_addr2, b2, regs );
     get_sf(&fl3, &regs->FPR_S(r3));
 
-    /* Multiply third and second operands */
-    mul_sf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Add the first operand with normalization */
-    pgm_check = add_sf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    pgm_check = ARCH_DEP(fused_sf)(&fl1, &fl2, &fl3, regs);
 
     /* Back to register */
     store_sf(&fl1, &regs->FPR_S(r1));
@@ -7281,14 +7327,9 @@ int     pgm_check;
     vfetch_sf(&fl2, effective_addr2, b2, regs );
     get_sf(&fl3, &regs->FPR_S(r3));
 
-    /* Multiply third and second operands */
-    mul_sf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Invert the sign of the first operand */
-    fl1.sign = ! (fl1.sign);
-
-    /* Subtract the first operand with normalization */
-    pgm_check = add_sf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    /* Subtract the first operand from the product. */
+    fl1.sign = !fl1.sign;
+    pgm_check = ARCH_DEP(fused_sf)(&fl1, &fl2, &fl3, regs);
 
     /* Back to register */
     store_sf(&fl1, &regs->FPR_S(r1));
@@ -7324,11 +7365,7 @@ int     pgm_check;
     vfetch_lf(&fl2, effective_addr2, b2, regs );
     get_lf(&fl3, &regs->FPR_L(r3));
 
-    /* Multiply long third and second operands */
-    mul_lf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Add long first operand with normalization */
-    pgm_check = add_lf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    pgm_check = ARCH_DEP(fused_lf)(&fl1, &fl2, &fl3, regs);
 
     /* Back to register */
     store_lf(&fl1, &regs->FPR_L(r1));
@@ -7364,14 +7401,9 @@ int     pgm_check;
     vfetch_lf(&fl2, effective_addr2, b2, regs );
     get_lf(&fl3, &regs->FPR_L(r3));
 
-    /* Multiply long third and second operands */
-    mul_lf(&fl2, &fl3, NOOVUNF, regs);
-
-    /* Invert the sign of the first operand */
-    fl1.sign = ! (fl1.sign);
-
-    /* Subtract long with normalization */
-    pgm_check = add_lf(&fl1, &fl2, NORMAL, NOSIGEX, regs);
+    /* Subtract the first operand from the product. */
+    fl1.sign = !fl1.sign;
+    pgm_check = ARCH_DEP(fused_lf)(&fl1, &fl2, &fl3, regs);
 
     /* Back to register */
     store_lf(&fl1, &regs->FPR_L(r1));
@@ -7411,7 +7443,7 @@ EXTENDED_FLOAT fxres;                   /* Extended result           */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate product */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fxp1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fxp1);
 
     /* Convert Addend to extended format */
     ARCH_DEP(lf_to_ef_unnorm)(&fxadd, &fl1);
@@ -7445,7 +7477,7 @@ EXTENDED_FLOAT fx1;                     /* Intermediate result       */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate result */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fx1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fx1);
 
     /* Place low-order part of result in register */
     ARCH_DEP(store_ef_unnorm_lo)(&fx1, &regs->FPR_L(r1));
@@ -7479,7 +7511,7 @@ EXTENDED_FLOAT fxres;                   /* Extended result           */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate product */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fxp1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fxp1);
 
     /* Convert Addend to extended format */
     ARCH_DEP(lf_to_ef_unnorm)(&fxadd, &fl1);
@@ -7514,7 +7546,7 @@ EXTENDED_FLOAT fx1;                     /* Intermediate result       */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate result */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fx1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fx1);
 
     /* Place result in register */
     ARCH_DEP(store_ef_unnorm)(&fx1, &regs->FPR_L(r1), &regs->FPR_L(r1+2));
@@ -7546,7 +7578,7 @@ EXTENDED_FLOAT fxres;                   /* Extended result           */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate product */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fxp1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fxp1);
 
     /* Convert Addend to extended format */
     ARCH_DEP(lf_to_ef_unnorm)(&fxadd, &fl1);
@@ -7572,7 +7604,7 @@ EXTENDED_FLOAT fx1;                     /* Intermediate result       */
     RRD(inst, regs, r1, r2, r3);
 
     TXF_FLOAT_INSTR_CHECK( regs );
-    HFPODD_CHECK(r1, regs);
+    HFPREG_CHECK(r1, regs);
     HFPREG2_CHECK(r2, r3, regs);
 
     /* Get the operands */
@@ -7580,7 +7612,7 @@ EXTENDED_FLOAT fx1;                     /* Intermediate result       */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate result */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fx1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fx1);
 
     /* Place high-order part of result in register */
     ARCH_DEP(store_ef_unnorm_hi)(&fx1, &regs->FPR_L(r1));
@@ -7615,7 +7647,7 @@ EXTENDED_FLOAT fxres;                   /* Extended result           */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate product */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fxp1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fxp1);
 
     /* Convert Addend to extended format */
     ARCH_DEP(lf_to_ef_unnorm)(&fxadd, &fl1);
@@ -7652,7 +7684,7 @@ EXTENDED_FLOAT fx1;                     /* Intermediate result       */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate result */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fx1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fx1);
 
     /* Place low-order part of result in register */
     ARCH_DEP(store_ef_unnorm_lo)(&fx1, &regs->FPR_L(r1));
@@ -7689,7 +7721,7 @@ EXTENDED_FLOAT fxres;                   /* Extended result           */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate product */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fxp1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fxp1);
 
     /* Convert Addend to extended format */
     ARCH_DEP(lf_to_ef_unnorm)(&fxadd, &fl1);
@@ -7728,7 +7760,7 @@ EXTENDED_FLOAT fx1;                     /* Intermediate result       */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate result */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fx1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fx1);
 
     /* Place result in register */
     ARCH_DEP(store_ef_unnorm)(&fx1, &regs->FPR_L(r1), &regs->FPR_L(r1+2));
@@ -7763,7 +7795,7 @@ EXTENDED_FLOAT fxres;                   /* Extended result           */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate product */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fxp1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fxp1);
 
     /* Convert Addend to extended format */
     ARCH_DEP(lf_to_ef_unnorm)(&fxadd, &fl1);
@@ -7800,7 +7832,7 @@ EXTENDED_FLOAT fx1;                     /* Intermediate result       */
     get_lf(&fl3, &regs->FPR_L(r3));
 
     /* Calculate intermediate result */
-    ARCH_DEP(mul_lf_to_ef_unnorm)(&fl2, &fl3, &fx1);
+    ARCH_DEP(multiply_lf_fraction)(&fl2, &fl3, &fx1);
 
     /* Place high-order part of result in register */
     ARCH_DEP(store_ef_unnorm_hi)(&fx1, &regs->FPR_L(r1));
