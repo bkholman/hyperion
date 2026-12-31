@@ -603,6 +603,7 @@ int pr_cmd( int argc, char *argv[], char *cmdline )
 int psw_cmd(int argc, char *argv[], char *cmdline)
 {
 REGS *regs;
+PSW   snapshot;
 BYTE  c;
 U64   newia=0;
 int   newam=0, newas=0, newcc=0, newcmwp=0, newpk=0, newpm=0, newsm=0;
@@ -797,26 +798,26 @@ char  buf[512];
 
     /* Display the PSW and each of its individual fields... */
 
-    DISPLAY_PSW( regs, buf ); // (just the raw hex PSW value)
+    display_psw_state( regs, &snapshot, buf, sizeof( buf ));
     // "Processor %s%02X PSW: %s"
     WRMSG( HHC02278, "I", PTYPSTR( sysblk.pcpu ), sysblk.pcpu, buf );
     // "sm=%2.2X pk=%d cmwp=%X as=%s cc=%d pm=%X am=%s ia=%"PRIX64
     WRMSG( HHC02300, "I",
-        regs->psw.sysmask,
-        regs->psw.pkey >> 4,
-        regs->psw.states,
-        (regs->psw.asc == PSW_PRIMARY_SPACE_MODE ? "pri" :
-            regs->psw.asc == PSW_ACCESS_REGISTER_MODE ? "ar" :
-            regs->psw.asc == PSW_SECONDARY_SPACE_MODE ? "sec" :
-            regs->psw.asc == PSW_HOME_SPACE_MODE ? "home" : "???"),
-        regs->psw.cc,
-        regs->psw.progmask,
-        (regs->psw.amode == 0 && regs->psw.amode64 == 0 ? "24" :
-            regs->psw.amode == 1 && regs->psw.amode64 == 0 ? "31" :
-            regs->psw.amode == 1 && regs->psw.amode64 == 1 ? "64" : "???"),
-        regs->psw.IA_G);
+        snapshot.sysmask,
+        snapshot.pkey >> 4,
+        snapshot.states,
+        (snapshot.asc == PSW_PRIMARY_SPACE_MODE ? "pri" :
+            snapshot.asc == PSW_ACCESS_REGISTER_MODE ? "ar" :
+            snapshot.asc == PSW_SECONDARY_SPACE_MODE ? "sec" :
+            snapshot.asc == PSW_HOME_SPACE_MODE ? "home" : "???"),
+        snapshot.cc,
+        snapshot.progmask,
+        (snapshot.amode == 0 && snapshot.amode64 == 0 ? "24" :
+            snapshot.amode == 1 && snapshot.amode64 == 0 ? "31" :
+            snapshot.amode == 1 && snapshot.amode64 == 1 ? "64" : "???"),
+        snapshot.IA_G);
 
-    if ( WAITSTATE( &regs->psw ) )
+    if ( WAITSTATE( &snapshot ) )
     {
         if ( !IS_IC_DISABLED_WAIT_PSW( regs ) )     rc = 1; /* Enabled Wait */
         else                                        rc = 2; /* Disabled Wait */
@@ -2034,327 +2035,346 @@ PUSH_GCC_WARNINGS()
 DISABLE_GCC_WARNING( "-Wformat" )
 #endif
 
+typedef struct
+{
+    U32 ints_state;
+    U32 ints_mask;
+    U16 chanset;
+    BYTE cpustate;
+    S64 instcount;
+    U64 siototal;
+    BYTE psw[16];
+}
+IPENDING_ENGINE;
+
+typedef struct
+{
+    bool online;
+    bool intwait;
+    bool lock_held;
+    bool sie_active;
+    const char* type;
+    IPENDING_ENGINE host;
+    IPENDING_ENGINE guest;
+}
+IPENDING_CPU;
+
+typedef struct
+{
+    int lcss;
+    U16 number;
+    bool busy;
+    bool reserved;
+    bool suspended;
+    bool io_pending;
+    bool pci_pending;
+    bool attention_pending;
+    bool lock_held;
+#if defined( OPTION_SHARED_DEVICES )
+    int shioactive;
+#endif
+}
+IPENDING_DEVICE;
+
+typedef struct
+{
+    int lcss;
+    U16 number;
+    int priority;
+    bool normal;
+    bool pci;
+    bool attention;
+}
+IPENDING_IO;
+
+static void snapshot_ipending_engine( IPENDING_ENGINE* state, REGS* regs, S64 instcount )
+{
+    state->ints_state = regs->ints_state;
+    state->ints_mask = regs->ints_mask;
+    state->chanset = regs->chanset;
+    state->cpustate = regs->cpustate;
+    state->instcount = instcount;
+    state->siototal = regs->siototal;
+    copy_psw( regs, state->psw );
+}
+
+static void display_ipending_engine( const IPENDING_CPU* cpu, unsigned index,
+    int arch_mode, U32 system_interrupts, U16 mainowner, U16 intowner,
+    CPU_BITMAP waiting_mask, bool guest )
+{
+    static const char* const states[] = { "?(0)", "STARTED", "STOPPING", "STOPPED" };
+    const IPENDING_ENGINE* state = guest ? &cpu->guest : &cpu->host;
+    const char* type = guest ? "IE" : cpu->type;
+    const BYTE* psw = state->psw;
+    char buf[256];
+
+    WRMSG( HHC00850, "I", type, index, IC_INTERRUPT_CPU( state ),
+        state->ints_state, state->ints_mask );
+    WRMSG( HHC00851, "I", type, index, IS_IC_INTERRUPT( state ) ? "" : "not " );
+    WRMSG( HHC00852, "I", type, index, system_interrupts & BIT(IC_IO) ? "" : "not " );
+    WRMSG( HHC00853, "I", type, index, IS_IC_CLKC( state ) ? "" : "not " );
+    WRMSG( HHC00854, "I", type, index, IS_IC_PTIMER( state ) ? "" : "not " );
+#if defined( _FEATURE_INTERVAL_TIMER )
+    WRMSG( HHC00855, "I", type, index, IS_IC_ITIMER( state ) ? "" : "not " );
+#if defined( _FEATURE_ECPSVM )
+    if (!guest)
+        WRMSG( HHC00856, "I", type, index, IS_IC_ECPSVTIMER( state ) ? "" : "not " );
+#endif
+#endif
+    WRMSG( HHC00857, "I", type, index, IS_IC_EXTCALL( state ) ? "" : "not " );
+    WRMSG( HHC00858, "I", type, index, IS_IC_EMERSIG( state ) ? "" : "not " );
+    WRMSG( HHC00859, "I", type, index, IS_IC_MCKPENDING( state ) ? "" : "not " );
+    WRMSG( HHC00860, "I", type, index, system_interrupts & BIT(IC_SERVSIG) ? "" : "not " );
+    if (!guest)
+    {
+        WRMSG( HHC00861, "I", type, index, index == mainowner ? "yes" : "no" );
+        WRMSG( HHC00862, "I", type, index, index == intowner ? "yes" : "no" );
+        WRMSG( HHC00863, "I", type, index,
+            cpu->intwait && !(waiting_mask & CPU_BIT( index )) ? "yes" : "no" );
+    }
+    WRMSG( HHC00864, "I", type, index, cpu->lock_held ? "" : "not " );
+
+    if (arch_mode == ARCH_370_IDX)
+    {
+        if (state->chanset == 0xffff)
+            STRLCPY( buf, "none" );
+        else
+            MSGBUF( buf, "%4.4X", state->chanset );
+        WRMSG( HHC00865, "I", type, index, buf );
+    }
+    WRMSG( HHC00866, "I", type, index, states[state->cpustate] );
+    WRMSG( HHC00867, "I", type, index, state->instcount );
+    WRMSG( HHC00868, "I", type, index, state->siototal );
+    if (arch_mode == ARCH_900_IDX)
+        MSGBUF( buf, "%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X %2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X",
+            psw[0], psw[1], psw[2], psw[3], psw[4], psw[5], psw[6], psw[7],
+            psw[8], psw[9], psw[10], psw[11], psw[12], psw[13], psw[14], psw[15] );
+    else
+        MSGBUF( buf, "%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X",
+            psw[0], psw[1], psw[2], psw[3], psw[4], psw[5], psw[6], psw[7] );
+
+    STRLCAT( buf, "\nHHC00869I" );
+    WRMSG( HHC00869, "I", type, index, buf );
+}
+
+static void display_ipending_device( const IPENDING_DEVICE* dev )
+{
+    char sysid[16], buf[80];
+#if defined( OPTION_SHARED_DEVICES )
+    if (dev->shioactive == DEV_SYS_NONE)
+        STRLCPY( sysid, "(none)" );
+    else if (dev->shioactive == DEV_SYS_LOCAL)
+        STRLCPY( sysid, "local" );
+    else
+        MSGBUF( sysid, "id=%d", dev->shioactive );
+#else
+    STRLCPY( sysid, dev->busy ? "local" : "(none)" );
+#endif
+    if (dev->busy)
+    {
+        MSGBUF( buf, "busy %s", sysid );
+        WRMSG( HHC00880, "I", dev->lcss, dev->number, buf );
+    }
+    if (dev->reserved)
+    {
+        MSGBUF( buf, "reserved %s", sysid );
+        WRMSG( HHC00880, "I", dev->lcss, dev->number, buf );
+    }
+    if (dev->suspended)
+        WRMSG( HHC00880, "I", dev->lcss, dev->number, "suspended" );
+    if (dev->io_pending)
+        WRMSG( HHC00880, "I", dev->lcss, dev->number, "I/O pending" );
+    if (dev->pci_pending)
+        WRMSG( HHC00880, "I", dev->lcss, dev->number, "PCI pending" );
+    if (dev->attention_pending)
+        WRMSG( HHC00880, "I", dev->lcss, dev->number, "Attn pending" );
+    if (dev->lock_held)
+        WRMSG( HHC00880, "I", dev->lcss, dev->number, "lock held" );
+}
+
 /*-------------------------------------------------------------------*/
 /* ipending command - display pending interrupts                     */
 /*-------------------------------------------------------------------*/
-int ipending_cmd(int argc, char *argv[], char *cmdline)
+int ipending_cmd( int argc, char* argv[], char* cmdline )
 {
-    DEVBLK *dev;                        /* -> Device block           */
-    IOINT  *io;                         /* -> I/O interrupt entry    */
-    U32    *crwarray;                   /* -> Channel Report queue   */
-    unsigned crwcount;
-    int     i;
-    int first, last;
-    char    sysid[12];
-    BYTE    curpsw[16];
-    char *states[] = { "?(0)", "STARTED", "STOPPING", "STOPPED" };
-    char buf[256];
+    IPENDING_CPU cpus[MAX_CPU_ENGS] = {0};
+    IPENDING_DEVICE* devices = NULL;
+    IPENDING_IO* entries = NULL;
+    U32* crws = NULL;
+    size_t device_count = 0, entry_count = 0, crw_count = 0;
+    CPU_BITMAP config_mask, started_mask, waiting_mask, sync_mask;
+    U32 system_interrupts;
+    int maxcpu, arch_mode, i;
+    bool syncing, has_crw_queue;
 
-    UNREFERENCED(argc);
-    UNREFERENCED(argv);
-    UNREFERENCED(cmdline);
+    /* Lock ownership is sampled before taking the diagnostic locks. */
+    const bool sigp_held = test_lock( &sysblk.sigplock );
+    const bool tod_held = test_lock( &sysblk.todlock );
+    const bool main_held = test_lock( &sysblk.mainlock );
+    const bool int_held = test_lock( &sysblk.intlock );
+    const bool ioq_held = test_lock( &sysblk.ioqlock );
+    const U16 mainowner = sysblk.mainowner;
+    const U16 intowner = sysblk.intowner;
 
-    first = last = -1;
+    UNREFERENCED( argc );
+    UNREFERENCED( argv );
+    UNREFERENCED( cmdline );
 
-    for (i = 0; i < sysblk.maxcpu; i++)
-    {
-        if (!IS_CPU_ONLINE(i))
-        {
-            if ( first == -1 )
-                first = last = i;
-            else
-                last++;
-            continue;
-        }
-
-        /*---------------------*/
-        /* CPU state and flags */
-        /*---------------------*/
-
-        if ( first > 0 )
-        {
-            if ( first == last )
-                WRMSG( HHC00820, "I", PTYPSTR(first), first );
-            else
-                WRMSG( HHC00815, "I", PTYPSTR(first), first, PTYPSTR(last), last );
-            first = last = -1;
-        }
-
-// /*DEBUG*/logmsg( "hsccmd.c: %s%02X: Any cpu interrupt %spending\n",
-// /*DEBUG*/    PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-// /*DEBUG*/    sysblk.regs[i]->cpuint ? "" : "not " );
-//
-        WRMSG( HHC00850, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IC_INTERRUPT_CPU(sysblk.regs[i]),
-                              sysblk.regs[i]->ints_state,
-                              sysblk.regs[i]->ints_mask);
-        WRMSG( HHC00851, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_INTERRUPT(sysblk.regs[i]) ? "" : "not ");
-        WRMSG( HHC00852, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_IOPENDING                 ? "" : "not ");
-        WRMSG( HHC00853, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_CLKC(sysblk.regs[i])      ? "" : "not ");
-        WRMSG( HHC00854, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_PTIMER(sysblk.regs[i])    ? "" : "not ");
-
-#if defined(_FEATURE_INTERVAL_TIMER)
-        WRMSG( HHC00855, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_ITIMER(sysblk.regs[i])    ? "" : "not ");
-#if defined(_FEATURE_ECPSVM)
-        WRMSG( HHC00856, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_ECPSVTIMER(sysblk.regs[i])? "" : "not ");
-#endif /*defined(_FEATURE_ECPSVM)*/
-#endif /*defined(_FEATURE_INTERVAL_TIMER)*/
-        WRMSG( HHC00857, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_EXTCALL(sysblk.regs[i]) ? "" : "not ");
-        WRMSG( HHC00858, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_EMERSIG(sysblk.regs[i]) ? "" : "not ");
-        WRMSG( HHC00859, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_MCKPENDING(sysblk.regs[i]) ? "" : "not ");
-        WRMSG( HHC00860, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              IS_IC_SERVSIG ? "" : "not ");
-        WRMSG( HHC00861, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              sysblk.regs[i]->cpuad == sysblk.mainowner ? "yes" : "no");
-        WRMSG( HHC00862, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              sysblk.regs[i]->cpuad == sysblk.intowner ? "yes" : "no");
-        WRMSG( HHC00863, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              sysblk.regs[i]->intwait && !(sysblk.waiting_mask & CPU_BIT(i)) ? "yes" : "no");
-        WRMSG( HHC00864, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              test_lock(&sysblk.cpulock[i]) ? "" : "not ");
-        if (ARCH_370_IDX == sysblk.arch_mode)
-        {
-            if (0xFFFF == sysblk.regs[i]->chanset)
-            {
-                MSGBUF( buf, "none");
-            }
-            else
-            {
-                MSGBUF( buf, "%4.4X", sysblk.regs[i]->chanset);
-            }
-            WRMSG( HHC00865, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad, buf );
-        }
-        WRMSG( HHC00866, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad,
-                              states[sysblk.regs[i]->cpustate] );
-        WRMSG( HHC00867, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad, INSTCOUNT(sysblk.regs[i]));
-        WRMSG( HHC00868, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad, sysblk.regs[i]->siototal);
-        copy_psw(sysblk.regs[i], curpsw);
-        if (ARCH_900_IDX == sysblk.arch_mode)
-        {
-            MSGBUF( buf, "%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X %2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X",
-                curpsw[0], curpsw[1], curpsw[2], curpsw[3],
-                curpsw[4], curpsw[5], curpsw[6], curpsw[7],
-                curpsw[8], curpsw[9], curpsw[10], curpsw[11],
-                curpsw[12], curpsw[13], curpsw[14], curpsw[15]);
-        }
-        else
-        {
-            MSGBUF( buf, "%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X",
-                curpsw[0], curpsw[1], curpsw[2], curpsw[3],
-                curpsw[4], curpsw[5], curpsw[6], curpsw[7]);
-        }
-        // "Processor %s%02X: psw %s"
-        STRLCAT( buf, "\nHHC00869I" );
-        WRMSG( HHC00869, "I", PTYPSTR(sysblk.regs[i]->cpuad), sysblk.regs[i]->cpuad, buf );
-
-        /*--------------------------*/
-        /* (same thing but for SIE) */
-        /*--------------------------*/
-
-        if (sysblk.regs[i]->sie_active)
-        {
-            WRMSG( HHC00850, "I", "IE", sysblk.regs[i]->cpuad,
-                            IC_INTERRUPT_CPU(sysblk.regs[i]),
-                            GUEST( sysblk.regs[i] )->ints_state,
-                            GUEST( sysblk.regs[i] )->ints_mask);
-            WRMSG( HHC00851, "I", "IE", sysblk.regs[i]->cpuad,
-                            IS_IC_INTERRUPT( GUEST( sysblk.regs[i] )) ? "" : "not ");
-            WRMSG( HHC00852, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_IOPENDING ? "" : "not ");
-            WRMSG( HHC00853, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_CLKC(       GUEST( sysblk.regs[i] )) ? "" : "not ");
-            WRMSG( HHC00854, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_PTIMER(     GUEST( sysblk.regs[i] )) ? "" : "not ");
-            WRMSG( HHC00855, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_ITIMER(     GUEST( sysblk.regs[i] )) ? "" : "not ");
-            WRMSG( HHC00857, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_EXTCALL(    GUEST( sysblk.regs[i] )) ? "" : "not ");
-            WRMSG( HHC00858, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_EMERSIG(    GUEST( sysblk.regs[i] )) ? "" : "not ");
-            WRMSG( HHC00859, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_MCKPENDING( GUEST( sysblk.regs[i] )) ? "" : "not ");
-            WRMSG( HHC00860, "I", "IE", sysblk.regs[i]->cpuad, IS_IC_SERVSIG ? "" : "not ");
-            WRMSG( HHC00864, "I", "IE", sysblk.regs[i]->cpuad, test_lock(&sysblk.cpulock[i]) ? "" : "not ");
-
-            if (ARCH_370_IDX == sysblk.arch_mode)
-            {
-                if (0xFFFF == GUEST( sysblk.regs[i] )->chanset)
-                {
-                    MSGBUF( buf, "none");
-                }
-                else
-                {
-                    MSGBUF( buf, "%4.4X", GUEST( sysblk.regs[i] )->chanset);
-                }
-                WRMSG( HHC00865, "I", "IE", sysblk.regs[i]->cpuad, buf );
-            }
-            WRMSG( HHC00866, "I", "IE", sysblk.regs[i]->cpuad, states[ GUEST( sysblk.regs[i] )->cpustate ]);
-            WRMSG( HHC00867, "I", "IE", sysblk.regs[i]->cpuad, (S64)GUEST( sysblk.regs[i] )->instcount);
-            WRMSG( HHC00868, "I", "IE", sysblk.regs[i]->cpuad, GUEST( sysblk.regs[i] )->siototal);
-            copy_psw( GUEST( sysblk.regs[i] ), curpsw );
-            if (ARCH_900_IDX == sysblk.arch_mode)
-            {
-               MSGBUF( buf, "%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X %2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X",
-                   curpsw[0], curpsw[1], curpsw[2], curpsw[3],
-                   curpsw[4], curpsw[5], curpsw[6], curpsw[7],
-                   curpsw[8], curpsw[9], curpsw[10], curpsw[11],
-                   curpsw[12], curpsw[13], curpsw[14], curpsw[15]);
-            }
-            else
-            {
-               MSGBUF( buf, "%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X%2.2X",
-                   curpsw[0], curpsw[1], curpsw[2], curpsw[3],
-                   curpsw[4], curpsw[5], curpsw[6], curpsw[7]);
-            }
-
-            // "Processor %s%02X: psw %s"
-            STRLCAT( buf, "\nHHC00869I" );
-            WRMSG(HHC00869, "I", "IE", sysblk.regs[i]->cpuad, buf);
-        }
-    }
-
-    /*------------------------*/
-    /* System masks and locks */
-    /*------------------------*/
-
-    if ( first > 0 )
-    {
-        if ( first == last )
-            WRMSG( HHC00820, "I", PTYPSTR(first), first );
-        else
-            WRMSG( HHC00815, "I", PTYPSTR(first), first, PTYPSTR(last), last );
-    }
-
-    // "config mask "F_CPU_BITMAP" started mask "F_CPU_BITMAP" waiting mask "F_CPU_BITMAP
-    WRMSG( HHC00870, "I", sysblk.config_mask, sysblk.started_mask, sysblk.waiting_mask );
-
-    // "syncbc mask "F_CPU_BITMAP" %s"
-    WRMSG( HHC00871, "I", sysblk.sync_mask, sysblk.syncing ? "sync in progress" : "" );
-
-    WRMSG( HHC00872, "I", test_lock(&sysblk.sigplock) ? "" : "not ");
-    WRMSG( HHC00873, "I", test_lock(&sysblk.todlock) ? "" : "not ");
-    WRMSG( HHC00874, "I", test_lock(&sysblk.mainlock) ? "" : "not ", sysblk.mainowner);
-    WRMSG( HHC00875, "I", test_lock(&sysblk.intlock) ? "" : "not ", sysblk.intowner);
-    WRMSG( HHC00876, "I", test_lock(&sysblk.ioqlock) ? "" : "not ");
-
-    /*----------------------*/
-    /* Channel Report queue */
-    /*----------------------*/
-
+    /* Match the configuration and channel status lock order. */
+    obtain_lock( &sysblk.config );
+    OBTAIN_INTLOCK( NULL );
+    OBTAIN_IOINTQLK();
     OBTAIN_CRWLOCK();
 
-    if ((crwarray = sysblk.crwarray) != NULL)
-        if ((crwcount = sysblk.crwcount) != 0)
-            if ((crwarray = malloc( crwcount * sizeof(U32) )) != NULL)
-                memcpy( crwarray, sysblk.crwarray, crwcount * sizeof(U32));
+    maxcpu = sysblk.maxcpu;
+    arch_mode = sysblk.arch_mode;
+    config_mask = sysblk.config_mask;
+    started_mask = sysblk.started_mask;
+    waiting_mask = sysblk.waiting_mask;
+    sync_mask = sysblk.sync_mask;
+    syncing = sysblk.syncing;
+    system_interrupts = sysblk.ints_state;
+
+    for (i = 0; i < maxcpu; ++i)
+    {
+        IPENDING_CPU* cpu = &cpus[i];
+        REGS* regs = sysblk.regs[i];
+        cpu->type = PTYPSTR( i );
+        if (!regs)
+            continue;
+        cpu->online = true;
+        cpu->intwait = regs->intwait;
+        cpu->lock_held = test_lock( &sysblk.cpulock[i] );
+        cpu->sie_active = regs->sie_active;
+        snapshot_ipending_engine( &cpu->host, regs, INSTCOUNT( regs ));
+        if (cpu->sie_active)
+            snapshot_ipending_engine( &cpu->guest, GUEST( regs ), GUEST( regs )->instcount );
+    }
+
+    has_crw_queue = sysblk.crwarray != NULL;
+    if (has_crw_queue)
+    {
+        crw_count = sysblk.crwcount;
+        if (crw_count && (crws = calloc( crw_count, sizeof( *crws ))))
+            memcpy( crws, sysblk.crwarray, crw_count * sizeof( *crws ));
+    }
+
+    for (DEVBLK* dev = sysblk.firstdev; dev; dev = dev->nextdev)
+        ++device_count;
+    if (device_count && (devices = calloc( device_count, sizeof( *devices ))))
+    {
+        IPENDING_DEVICE* current = devices;
+        for (DEVBLK* dev = sysblk.firstdev; dev; dev = dev->nextdev, ++current)
+        {
+            const bool valid = dev->pmcw.flag5 & PMCW5_V;
+            current->lcss = SSID_TO_LCSS( dev->ssid );
+            current->number = dev->devnum;
+            current->busy = dev->busy && !(dev->suspended
+#if defined( OPTION_SHARED_DEVICES )
+                && dev->shioactive == DEV_SYS_NONE
+#endif
+            );
+            current->reserved = dev->reserved;
+            current->suspended = dev->scsw.flag3 & SCSW3_AC_SUSP;
+            current->io_pending = valid && (dev->scsw.flag3 & SCSW3_SC_PEND);
+            current->pci_pending = valid && (dev->pciscsw.flag3 & SCSW3_SC_PEND);
+            current->attention_pending = valid && (dev->attnscsw.flag3 & SCSW3_SC_PEND);
+            current->lock_held = valid && test_lock( &dev->lock );
+#if defined( OPTION_SHARED_DEVICES )
+            current->shioactive = dev->shioactive;
+#endif
+        }
+    }
+
+    for (IOINT* io = sysblk.iointq; io; io = io->next)
+        ++entry_count;
+    if (entry_count && (entries = calloc( entry_count, sizeof( *entries ))))
+    {
+        IPENDING_IO* current = entries;
+        for (IOINT* io = sysblk.iointq; io; io = io->next, ++current)
+        {
+            current->lcss = SSID_TO_LCSS( io->dev->ssid );
+            current->number = io->dev->devnum;
+            current->priority = io->priority;
+            current->normal = io->pending;
+            current->pci = io->pcipending;
+            current->attention = io->attnpending;
+        }
+    }
 
     RELEASE_CRWLOCK();
+    RELEASE_IOINTQLK();
+    RELEASE_INTLOCK( NULL );
+    release_lock( &sysblk.config );
 
-    if (!crwarray)
-        //     HHC00883 "Channel Report queue: (NULL)"
-        WRMSG( HHC00883, "I");
-    else if (!crwcount)
-        //     HHC00884 "Channel Report queue: (empty)"
-        WRMSG( HHC00884, "I");
+    /* Report the held samples without drawing on live interrupt state. */
+    if ((crw_count && !crws) || (device_count && !devices) || (entry_count && !entries))
+    {
+        free( crws );
+        free( devices );
+        free( entries );
+        WRMSG( HHC02544, "E", "interrupt snapshot", "calloc", strerror( ENOMEM ));
+        return -1;
+    }
+
+    for (i = 0; i < maxcpu; ++i)
+    {
+        if (cpus[i].online)
+        {
+            display_ipending_engine( &cpus[i], i, arch_mode, system_interrupts,
+                mainowner, intowner, waiting_mask, false );
+            if (cpus[i].sie_active)
+                display_ipending_engine( &cpus[i], i, arch_mode, system_interrupts,
+                    mainowner, intowner, waiting_mask, true );
+        }
+        else
+        {
+            int first = i;
+            while (i + 1 < maxcpu && !cpus[i + 1].online)
+                ++i;
+            if (first == i)
+                WRMSG( HHC00820, "I", cpus[first].type, first );
+            else
+                WRMSG( HHC00815, "I", cpus[first].type, first, cpus[i].type, i );
+        }
+    }
+
+    WRMSG( HHC00870, "I", config_mask, started_mask, waiting_mask );
+    WRMSG( HHC00871, "I", sync_mask, syncing ? "sync in progress" : "" );
+    WRMSG( HHC00872, "I", sigp_held ? "" : "not " );
+    WRMSG( HHC00873, "I", tod_held ? "" : "not " );
+    WRMSG( HHC00874, "I", main_held ? "" : "not ", mainowner );
+    WRMSG( HHC00875, "I", int_held ? "" : "not ", intowner );
+    WRMSG( HHC00876, "I", ioq_held ? "" : "not " );
+
+    if (!has_crw_queue)
+        WRMSG( HHC00883, "I" );
+    else if (!crw_count)
+        WRMSG( HHC00884, "I" );
     else
     {
-        U32 crw;
         char buf[256];
-
-        //     HHC00885 "Channel Report queue:"
-        WRMSG( HHC00885, "I");
-
-        for (i=0; i < (int) crwcount; i++)
-        {
-            crw = *(crwarray + i);
-            //     HHC00886 "CRW 0x%8.8X: %s"
-            WRMSG( HHC00886, "I", crw, FormatCRW( crw, buf, sizeof(buf) ));
-        }
-        free( crwarray );
+        WRMSG( HHC00885, "I" );
+        for (size_t index = 0; index < crw_count; ++index)
+            WRMSG( HHC00886, "I", crws[index], FormatCRW( crws[index], buf, sizeof( buf )));
     }
 
-    /*-------------------------*/
-    /* Device interrupt status */
-    /*-------------------------*/
+    for (size_t index = 0; index < device_count; ++index)
+        display_ipending_device( &devices[index] );
 
-    for (dev = sysblk.firstdev; dev != NULL; dev = dev->nextdev)
+    WRMSG( HHC00881, "I", entry_count ? "" : " (NULL)" );
+    for (size_t index = 0; index < entry_count; ++index)
     {
-#if defined( OPTION_SHARED_DEVICES )
-        if (dev->shioactive == DEV_SYS_NONE)
-            STRLCPY( sysid, "(none)" );
-        else if (dev->shioactive == DEV_SYS_LOCAL)
-            STRLCPY( sysid, "local" );
-        else
-            MSGBUF( sysid, "id=%d", dev->shioactive);
-#else // !defined( OPTION_SHARED_DEVICES )
-        if (dev->busy && !(dev->suspended))
-            STRLCPY( sysid, "local" );
-        else
-            STRLCPY( sysid, "(none)" );
-#endif // defined( OPTION_SHARED_DEVICES )
-        if (dev->busy && !(dev->suspended
-#if defined( OPTION_SHARED_DEVICES )
-            && dev->shioactive == DEV_SYS_NONE
-#endif // defined( OPTION_SHARED_DEVICES )
-        ))
-        {
-            // "device %1d:%04X: status %s"
-            MSGBUF(buf, "busy %s", sysid);
-            WRMSG(HHC00880, "I", LCSS_DEVNUM, buf);
-        }
-        if (dev->reserved)
-        {
-            MSGBUF(buf, "reserved %s", sysid);
-            WRMSG(HHC00880, "I", LCSS_DEVNUM, buf);
-        }
-        if (dev->scsw.flag3 & SCSW3_AC_SUSP)
-        {
-            WRMSG(HHC00880, "I", LCSS_DEVNUM, "suspended" );
-        }
-        if ((dev->scsw.flag3 & SCSW3_SC_PEND) && (dev->pmcw.flag5 & PMCW5_V))
-        {
-            WRMSG(HHC00880, "I", LCSS_DEVNUM, "I/O pending" );
-        }
-        if ((dev->pciscsw.flag3 & SCSW3_SC_PEND) && (dev->pmcw.flag5 & PMCW5_V))
-        {
-            WRMSG(HHC00880, "I", LCSS_DEVNUM, "PCI pending" );
-        }
-        if ((dev->attnscsw.flag3 & SCSW3_SC_PEND) && (dev->pmcw.flag5 & PMCW5_V))
-        {
-            WRMSG(HHC00880, "I", LCSS_DEVNUM, "Attn pending" );
-        }
-        if (test_lock(&dev->lock) && (dev->pmcw.flag5 & PMCW5_V))
-        {
-            WRMSG(HHC00880, "I", LCSS_DEVNUM, "lock held" );
-        }
+        const IPENDING_IO* io = &entries[index];
+        WRMSG( HHC00882, "I", io->lcss, io->number,
+            io->normal ? " normal, " : "", io->pci ? " PCI,    " : "",
+            io->attention ? " ATTN,   " : "",
+            (io->normal || io->pci || io->attention) ? "" : " unknown,",
+            (io->priority >> 16) & 0xff, (io->priority >> 8) & 0xff, io->priority & 0xff );
     }
-
-    /*---------------------*/
-    /* I/O Interrupt Queue */
-    /*---------------------*/
-
-    if (!sysblk.iointq)
-        WRMSG( HHC00881, "I", " (NULL)");
-    else
-        WRMSG( HHC00881, "I", "");
-
-    for (io = sysblk.iointq; io; io = io->next)
-    {
-        // "device %1d:%04X: %s%s%s%s pri ISC %02X CSS %02X CU %02X"
-        WRMSG( HHC00882, "I", SSID_TO_LCSS(io->dev->ssid), io->dev->devnum
-                ,io->pending      ? " normal, " : ""
-                ,io->pcipending   ? " PCI,    " : ""
-                ,io->attnpending  ? " ATTN,   " : ""
-                ,!(io->pending || io->pcipending || io->attnpending) ?
-                                    " unknown," : ""
-                ,(io->priority >> 16) & 0xFF
-                ,(io->priority >>  8) & 0xFF
-                , io->priority        & 0xFF
-                 );
-    }
-
+    free( crws );
+    free( devices );
+    free( entries );
     return 0;
 }
 
