@@ -49,8 +49,7 @@ DISABLE_GCC_UNUSED_SET_WARNING;
 
 #define PSACSTK         0x380           /* Ptr to FRR stack          */
 #define PSALSFCC        0x3F4           /* Branch addr if stack full */
-#define PSAXMFLG        0x49C           /* Cross Memory Flags        */
-/* Bit settings for PSAXMFLG */
+/* Secondary-space indicator stored in an FRR stack entry. */
 #define PSAXMODE        0x40            /* 0=Primary, 1=Secondary    */
 
 #define PSAXMCR3        0x5C4           /* CR3 & CR4 in PSA          */
@@ -534,144 +533,195 @@ int     acc_mode = 0;                   /* access mode to use        */
 } /* end function release_cms_lock */
 
 
-#if !defined(FEATURE_TRACING)
-/*-------------------------------------------------------------------*/
-/* E508       - Trace SVC Interruption                         [SSE] */
-/*-------------------------------------------------------------------*/
+#if __GEN_ARCH == 370 && !defined(FEATURE_TRACING)
+
+/* Logical locations and field offsets from GA22-7079-1, pp. 6–7. */
+enum {
+    MVS_TRACE_HEADER = 0x54,
+    MVS_TRACE_CSW = 0x40,
+    MVS_TRACE_SVC_INFO = 0x88,
+    MVS_TRACE_PROGRAM_INFO = 0x8C,
+    MVS_TRACE_TEA = 0x90,
+    MVS_TRACE_IO_ADDRESS = 0xBA,
+    MVS_TRACE_CURRENT_TCB = 0x21C,
+    MVS_TRACE_CHANNEL_SET = 0x414,
+    MVS_TRACE_SRB_PASID = 14,
+    MVS_TRACE_SRB_TCB = 16,
+    MVS_TRACE_ENTRY_SIZE = 32,
+};
+
+static void ARCH_DEP(mvs_trace_record)(BYTE record[MVS_TRACE_ENTRY_SIZE],
+    BYTE operation, VADR mark_addr, VADR psw_addr, int space, REGS *regs)
+{
+    static const BYTE type[] = { 2, 3, 4, 5, 7, 8 };
+    VADR mask = ADDRESS_MAXWRAP( regs );
+    VADR srb = regs->GR_L(0) & mask;
+    VADR rb = regs->GR_L(3) & mask;
+    U32 info;
+    ETOD clock;
+
+    ARCH_DEP( vfetchc )( record, 7, psw_addr, space, regs );
+    record[20] = record[2];
+    record[2] = type[operation - 8] << 4;
+    record[21] = regs->cpuad;
+    STORE_HW( record + 22, ARCH_DEP( vfetch2 )( mark_addr, space, regs ) );
+
+    if (operation == 0x0B)
+    {
+        U16 ioaddr = ARCH_DEP( vfetch2 )( MVS_TRACE_IO_ADDRESS, space, regs );
+        record[2] |= (ioaddr >> 8) & 0x0F;
+        record[3] = ioaddr;
+        ARCH_DEP( vfetchc )( record + 8, 7, MVS_TRACE_CSW, space, regs );
+#if defined(FEATURE_CHANNEL_SWITCHING)
+        U16 chanset = ARCH_DEP( vfetch2 )( MVS_TRACE_CHANNEL_SET, space, regs );
+        record[21] = ((chanset & 0x0F) << 4) | (regs->cpuad & 0x0F);
+#endif
+    }
+    else
+    {
+        U32 word8 = regs->GR_L(15);
+        U32 word12 = regs->GR_L(0);
+        BYTE ilc = 0;
+
+        switch (operation)
+        {
+            case 0x08:  /* SVC interruption */
+                info = ARCH_DEP( vfetch4 )( MVS_TRACE_SVC_INFO, space, regs );
+                ilc = (BYTE)(info >> 16);
+                record[3] = info;
+                break;
+
+            case 0x09:  /* Program interruption */
+                info = ARCH_DEP( vfetch4 )( MVS_TRACE_PROGRAM_INFO, space, regs );
+                ilc = (BYTE)(info >> 16);
+                record[3] = info;
+                word12 = ARCH_DEP( vfetch4 )( MVS_TRACE_TEA, space, regs );
+                break;
+
+            case 0x0A:  /* Initial SRB dispatch */
+                word8 = ARCH_DEP( vfetch2 )( (srb + MVS_TRACE_SRB_PASID) & mask,
+                                           space, regs );
+                record[3] = 0;
+                break;
+
+            case 0x0C:  /* Task dispatch */
+                ilc = ARCH_DEP( vfetchb )( (rb - 3) & mask, space, regs );
+                record[3] = ARCH_DEP( vfetchb )( (rb - 1) & mask, space, regs );
+                break;
+
+            case 0x0D:  /* SVC return */
+                ilc = ARCH_DEP( vfetchb )( (psw_addr - 19) & mask, space, regs );
+                record[3] = ARCH_DEP( vfetchb )( (psw_addr - 17) & mask, space, regs );
+                break;
+        }
+
+        STORE_FW( record + 8, word8 );
+        STORE_FW( record + 12, word12 );
+        STORE_FW( record + 16, regs->GR_L(1) );
+        record[20] = operation == 0x0A ? 0
+                   : (record[20] & 0x3F) | ((ilc & 0x06) << 5);
+    }
+
+    VADR tcb = operation == 0x0A ? (srb + MVS_TRACE_SRB_TCB) & mask
+                                 : MVS_TRACE_CURRENT_TCB;
+    STORE_FW( record + 24, ARCH_DEP( vfetch4 )( tcb, space, regs ) );
+
+    etod_clock( regs, &clock, ETOD_standard );
+    STORE_FW( record + 28, (U32)(ETOD2TOD( clock ) >> 8) );
+}
+
+static void ARCH_DEP(trace_mvs)(BYTE inst[], REGS *regs)
+{
+    int b1, b2, space;
+    VADR mark_addr, psw_addr, header, mask;
+    BYTE record[MVS_TRACE_ENTRY_SIZE] = { 0 };
+
+    SSE( inst, regs, b1, mark_addr, b2, psw_addr );
+    PER_ZEROADDR_XCHECK2( regs, b1, b2 );
+    GUEST_CHECK();
+
+    mask = ADDRESS_MAXWRAP( regs );
+    space = ECMODE( &regs->psw ) && SECONDARY_SPACE_MODE( &regs->psw )
+        ? USE_SECONDARY_SPACE : USE_PRIMARY_SPACE;
+    header = ARCH_DEP( vfetch4 )( MVS_TRACE_HEADER, space, regs ) & mask;
+    if (header & 7)
+        ARCH_DEP( program_interrupt )( regs, PGM_SPECIFICATION_EXCEPTION );
+
+    /* Hold the allocation through the entry store so assists on other
+       CPUs cannot reuse the slot while this one is being published.
+       Program interruption releases the main-storage lock on a fault. */
+    OBTAIN_MAINLOCK_UNCONDITIONAL( regs );
+    for (;;)
+    {
+        U32 current = ARCH_DEP( vfetch4 )( header, space, regs );
+        U32 start = ARCH_DEP( vfetch4 )( (header + 4) & mask, space, regs );
+        U32 limit = ARCH_DEP( vfetch4 )( (header + 8) & mask, space, regs );
+        U32 advanced = current + MVS_TRACE_ENTRY_SIZE;
+        bool wrap = advanced >= limit;
+        U32 selected = wrap ? start : advanced;
+        VADR entry = selected & mask;
+
+        if (entry & (MVS_TRACE_ENTRY_SIZE - 1))
+            ARCH_DEP( program_interrupt )( regs, PGM_SPECIFICATION_EXCEPTION );
+
+        ARCH_DEP( mvs_trace_record )( record, inst[1], mark_addr, psw_addr,
+                                       space, regs );
+
+        /* Both operands are aligned and each lies in one key block.
+           Resolve both write operands before changing either one. */
+        BYTE *header_bytes = MADDRL( header, 4, space, regs,
+                                    ACCTYPE_WRITE_SKP, regs->psw.pkey );
+        BYTE *header_key = regs->dat.storkey;
+        BYTE *entry_bytes = MADDRL( entry, sizeof(record), space, regs,
+                                   ACCTYPE_WRITE_SKP, regs->psw.pkey );
+        BYTE *entry_key = regs->dat.storkey;
+
+        /* Interlock with a CPU that updates the header through CS. */
+        U32 expected = CSWAP32( current );
+        if (!cmpxchg4( &expected, CSWAP32( selected ), header_bytes ))
+        {
+            memcpy( entry_bytes, record, sizeof(record) );
+            ARCH_DEP( or_storage_key_by_ptr )( header_key, STORKEY_REF | STORKEY_CHANGE );
+            ARCH_DEP( or_storage_key_by_ptr )( entry_key, STORKEY_REF | STORKEY_CHANGE );
+            ITIMER_UPDATE( header, 3, regs );
+            ITIMER_UPDATE( entry, sizeof(record) - 1, regs );
+            regs->psw.cc = wrap;
+            break;
+        }
+    }
+    RELEASE_MAINLOCK_UNCONDITIONAL( regs );
+}
+
 DEF_INST(trace_svc_interruption)
 {
-int     b1, b2;                         /* Values of base field      */
-VADR    effective_addr1,
-        effective_addr2;                /* Effective addresses       */
-
-    SSE(inst, regs, b1, effective_addr1, b2, effective_addr2);
-    PER_ZEROADDR_XCHECK2( regs, b1, b2 );
-
-    GUEST_CHECK( );
-
-    /* Specification exception if operands are not on word boundary */
-    if ((effective_addr1 & 0x00000003) || (effective_addr2 & 0x00000003))
-        ARCH_DEP(program_interrupt) (regs, PGM_SPECIFICATION_EXCEPTION);
-
-    PTT_ERR("*E508 TRSVC",effective_addr1,effective_addr2,regs->psw.IA_L);
-    /*INCOMPLETE: NO TRACE ENTRY IS GENERATED*/
+    ARCH_DEP( trace_mvs )( inst, regs );
 }
 
-
-/*-------------------------------------------------------------------*/
-/* E509       - Trace Program Interruption                     [SSE] */
-/*-------------------------------------------------------------------*/
 DEF_INST(trace_program_interruption)
 {
-int     b1, b2;                         /* Values of base field      */
-VADR    effective_addr1,
-        effective_addr2;                /* Effective addresses       */
-
-    SSE(inst, regs, b1, effective_addr1, b2, effective_addr2);
-    PER_ZEROADDR_XCHECK2( regs, b1, b2 );
-
-    GUEST_CHECK( );
-
-    /* Specification exception if operands are not on word boundary */
-    if ((effective_addr1 & 0x00000003) || (effective_addr2 & 0x00000003))
-        ARCH_DEP(program_interrupt) (regs, PGM_SPECIFICATION_EXCEPTION);
-
-    PTT_ERR("*E509 TRPGM",effective_addr1,effective_addr2,regs->psw.IA_L);
-    /*INCOMPLETE: NO TRACE ENTRY IS GENERATED*/
+    ARCH_DEP( trace_mvs )( inst, regs );
 }
 
-
-/*-------------------------------------------------------------------*/
-/* E50A       - Trace Initial SRB Dispatch                     [SSE] */
-/*-------------------------------------------------------------------*/
 DEF_INST(trace_initial_srb_dispatch)
 {
-int     b1, b2;                         /* Values of base field      */
-VADR    effective_addr1,
-        effective_addr2;                /* Effective addresses       */
-
-    SSE(inst, regs, b1, effective_addr1, b2, effective_addr2);
-    PER_ZEROADDR_XCHECK2( regs, b1, b2 );
-
-    GUEST_CHECK( );
-
-    /* Specification exception if operands are not on word boundary */
-    if ((effective_addr1 & 0x00000003) || (effective_addr2 & 0x00000003))
-        ARCH_DEP(program_interrupt) (regs, PGM_SPECIFICATION_EXCEPTION);
-
-    PTT_ERR("*E50A TRSRB",effective_addr1,effective_addr2,regs->psw.IA_L);
-    /*INCOMPLETE: NO TRACE ENTRY IS GENERATED*/
+    ARCH_DEP( trace_mvs )( inst, regs );
 }
 
-
-/*-------------------------------------------------------------------*/
-/* E50B       - Trace I/O Interruption                         [SSE] */
-/*-------------------------------------------------------------------*/
 DEF_INST(trace_io_interruption)
 {
-int     b1, b2;                         /* Values of base field      */
-VADR    effective_addr1,
-        effective_addr2;                /* Effective addresses       */
-
-    SSE(inst, regs, b1, effective_addr1, b2, effective_addr2);
-    PER_ZEROADDR_XCHECK2( regs, b1, b2 );
-
-    GUEST_CHECK( );
-
-    /* Specification exception if operands are not on word boundary */
-    if ((effective_addr1 & 0x00000003) || (effective_addr2 & 0x00000003))
-        ARCH_DEP(program_interrupt) (regs, PGM_SPECIFICATION_EXCEPTION);
-
-    PTT_ERR("*E50B TRIO",effective_addr1,effective_addr2,regs->psw.IA_L);
-    /*INCOMPLETE: NO TRACE ENTRY IS GENERATED*/
+    ARCH_DEP( trace_mvs )( inst, regs );
 }
 
-
-/*-------------------------------------------------------------------*/
-/* E50C       - Trace Task Dispatch                            [SSE] */
-/*-------------------------------------------------------------------*/
 DEF_INST(trace_task_dispatch)
 {
-int     b1, b2;                         /* Values of base field      */
-VADR    effective_addr1,
-        effective_addr2;                /* Effective addresses       */
-
-    SSE(inst, regs, b1, effective_addr1, b2, effective_addr2);
-    PER_ZEROADDR_XCHECK2( regs, b1, b2 );
-
-    GUEST_CHECK( );
-
-    /* Specification exception if operands are not on word boundary */
-    if ((effective_addr1 & 0x00000003) || (effective_addr2 & 0x00000003))
-        ARCH_DEP(program_interrupt) (regs, PGM_SPECIFICATION_EXCEPTION);
-
-    PTT_ERR("*E50C TRTSK",effective_addr1,effective_addr2,regs->psw.IA_L);
-    /*INCOMPLETE: NO TRACE ENTRY IS GENERATED*/
+    ARCH_DEP( trace_mvs )( inst, regs );
 }
 
-
-/*-------------------------------------------------------------------*/
-/* E50D       - Trace SVC Return                               [SSE] */
-/*-------------------------------------------------------------------*/
 DEF_INST(trace_svc_return)
 {
-int     b1, b2;                         /* Values of base field      */
-VADR    effective_addr1,
-        effective_addr2;                /* Effective addresses       */
-
-    SSE(inst, regs, b1, effective_addr1, b2, effective_addr2);
-    PER_ZEROADDR_XCHECK2( regs, b1, b2 );
-
-    GUEST_CHECK( );
-
-    /* Specification exception if operands are not on word boundary */
-    if ((effective_addr1 & 0x00000003) || (effective_addr2 & 0x00000003))
-        ARCH_DEP(program_interrupt) (regs, PGM_SPECIFICATION_EXCEPTION);
-
-    PTT_ERR("*E50D TRRTN",effective_addr1,effective_addr2,regs->psw.IA_L);
-    /*INCOMPLETE: NO TRACE ENTRY IS GENERATED*/
+    ARCH_DEP( trace_mvs )( inst, regs );
 }
-#endif /*!defined(FEATURE_TRACING)*/
+#endif /* S/370 MVS trace assists */
 
 
 /*-------------------------------------------------------------------*/
@@ -743,117 +793,63 @@ DEF_INST( add_frr )
 */
 
 int     r1, r2;
-VADR    frrstak;
-VADR    frrparm;
-VADR    frrlast;
-U32     frrsize;
-VADR    frrcurr;
-VADR    frrnext;
-VADR    newia;
-VADR    cr_ptr;
-BYTE    entrycode;
-U32     size, len;
-VADR    clear_vaddr;
-static const BYTE zeros[256] = {0};
-
-#define FRRSPARM    0x08
-
-/* Entry code bits in r1 */
-#define EUT         0x80
-#define FULLXM      0x08
-#define PRIMARY     0x04
-#define LOCAL       0x02
-#define GLOBAL      0x01
-#define HOME        0x00
+int     space;
+VADR    mask, table, last, current, next, current_field;
+U32     stride, flags, routine;
+BYTE    entry[32] = { 0 };
+BYTE    cr34[8];
+VADR    extension = 0;
+bool    save_extension;
 
     RRE( inst, regs, r1, r2 );
-
     PRIV_CHECK( regs );
 
-    /* Obtain needed values from the FRR stack pointers */
-    frrstak = ARCH_DEP( vfetch4 )( PSACSTK,                                  USE_PRIMARY_SPACE, regs ) & ADDRESS_MAXWRAP( regs );
-    frrparm = ARCH_DEP( vfetch4 )( (frrstak +  0),                           USE_PRIMARY_SPACE, regs ) & ADDRESS_MAXWRAP( regs );
-    frrlast = ARCH_DEP( vfetch4 )( (frrstak +  4) & ADDRESS_MAXWRAP( regs ), USE_PRIMARY_SPACE, regs ) & ADDRESS_MAXWRAP( regs );
-    frrsize = ARCH_DEP( vfetch4 )( (frrstak +  8) & ADDRESS_MAXWRAP( regs ), USE_PRIMARY_SPACE, regs );
-    frrcurr = ARCH_DEP( vfetch4 )( (frrstak + 12) & ADDRESS_MAXWRAP( regs ), USE_PRIMARY_SPACE, regs ) & ADDRESS_MAXWRAP( regs );
-    frrnext = (frrcurr + frrsize) & ADDRESS_MAXWRAP( regs );
+    mask = ADDRESS_MAXWRAP( regs );
+    space = ECMODE( &regs->psw ) && SECONDARY_SPACE_MODE( &regs->psw )
+        ? USE_SECONDARY_SPACE : USE_PRIMARY_SPACE;
+    table = ARCH_DEP( vfetch4 )( PSACSTK, space, regs ) & mask;
+    FW_CHECK( table, regs );
+    last = ARCH_DEP( vfetch4 )( (table + 4) & mask, space, regs ) & mask;
+    stride = ARCH_DEP( vfetch4 )( (table + 8) & mask, space, regs );
+    current_field = (table + 12) & mask;
+    current = ARCH_DEP( vfetch4 )( current_field, space, regs ) & mask;
+    FW_CHECK( current, regs );
+    if (stride != sizeof(entry))
+        ARCH_DEP( program_interrupt )( regs, PGM_SPECIFICATION_EXCEPTION );
 
-    /* Determine if FRR stack is full. If yes, then
-       branch to the system supplied code at PSALFSCC
-    */
-    if (frrnext > frrlast)
+    if (current > mask - stride || current + stride > last)
     {
-        newia = ARCH_DEP( vfetch4 )( PSALSFCC, USE_PRIMARY_SPACE, regs ) & ADDRESS_MAXWRAP( regs );
-        SET_PSW_IA_AND_MAYBE_IP( regs, newia );
+        /* Lowcore contains the first recovery instruction, including after prefix relocation. */
+        SET_PSW_IA_AND_MAYBE_IP( regs, PSALSFCC );
         return;
     }
 
-    /* Perform exactly one of the following three functions based on the entry code from r1 */
-    entrycode = regs->GR_LHLCL( r1 );
+    next = current + stride;
+    flags = (regs->GR_L(r1) & 0x00FFFFBF)
+          | (space == USE_SECONDARY_SPACE ? PSAXMODE : 0);
+    save_extension = (flags & 0x0C) != 0; /* FULLXM or PRIMARY */
+    routine = (regs->GR_L(r2) & mask & ~1U) | (flags != 0);
+    STORE_FW( entry, routine );
+    STORE_FW( entry + 4, flags );
 
-    /*  1. SETFRR  A,MODE=HOME (no LOCAL/GLOBAL or EUT specification) */
-
-    if (entrycode == HOME)
+    /* Resolve every operand before publishing any part of the push. */
+    ARCH_DEP( validate_operand )( current_field, space, 3, ACCTYPE_WRITE_SKP, regs );
+    ARCH_DEP( validate_operand )( next, space, sizeof(entry) - 1, ACCTYPE_WRITE_SKP, regs );
+    if (save_extension)
     {
-        /* Set the FRR entry point from r2 in the stack */
-        ARCH_DEP( vstore4 )( regs->GR_L(r2), frrnext, USE_PRIMARY_SPACE, regs );
+        /* Retain the existing toolkit's optional extension placement. Its descriptor
+           layout is separate from the standard FRR stack entry (H-084). */
+        VADR base = ARCH_DEP( vfetch4 )( table, space, regs ) & mask;
+        extension = (table + ((next - base) >> 2) + 120) & mask;
+        ARCH_DEP( vfetchc )( cr34, sizeof(cr34) - 1, PSAXMCR3, space, regs );
+        ARCH_DEP( validate_operand )( extension, space, sizeof(cr34) - 1, ACCTYPE_WRITE_SKP, regs );
     }
 
-    /*  2. SETFRR A,MODE=(HOME, with any combination of LOCAL or GLOBAL or EUT=YES.  */
-
-    else if ((!(entrycode & (FULLXM + PRIMARY))) && (entrycode & (EUT + GLOBAL + LOCAL)))
-    {
-        /* Set the FRR entry point from r2 in the stack */
-        ARCH_DEP( vstore4 )( regs->GR_L(r2) | 0x00000001, frrnext, USE_PRIMARY_SPACE, regs );
-
-        /* The entry code is stored in the FRR stack */
-        ARCH_DEP( vstoreb )( entrycode, (frrnext + 7) & ADDRESS_MAXWRAP( regs ), USE_PRIMARY_SPACE, regs );
-    }
-
-    /*  3. SETFRR A,MODE=(FULLXM | PRIMARY, with any or no combination of LOCAL or GLOBAL or EUT=YES.  */
-
-    else
-    {
-        BYTE cr34[8];  // CR3 and CR4
-
-        /* Set the FRR entry point from r2 in the stack */
-        ARCH_DEP( vstore4 )( regs->GR_L(r2) | 0x00000001, frrnext, USE_PRIMARY_SPACE, regs );
-
-        /* Check if in secondary access mode; if yes turn on secondary bit in the entry code */
-        if (ARCH_DEP( vfetchb )( (PSAXMFLG & ADDRESS_MAXWRAP( regs )), USE_PRIMARY_SPACE, regs ) & PSAXMODE)
-            entrycode |= PSAXMODE;  // indicate to FRR in secondary mode
-
-        /* The entry code is stored in the FRR stack */
-        ARCH_DEP( vstoreb )( entrycode, ((frrnext + 7) & ADDRESS_MAXWRAP( regs )), USE_PRIMARY_SPACE, regs );
-
-        /* Compute the address of the FRR area where CR3 and CR4 are copied from the PSA */
-        cr_ptr = frrnext - frrparm;
-        cr_ptr = cr_ptr >> 2;
-        cr_ptr = (frrstak + cr_ptr + 120) & ADDRESS_MAXWRAP( regs );
-
-        /* Copy CR3 and CR4 values from PSA to computed FRR area */
-        ARCH_DEP( vfetchc )( cr34, 8-1, PSAXMCR3, USE_PRIMARY_SPACE, regs );
-        ARCH_DEP( vstorec )( cr34, 8-1, cr_ptr, 0, regs );
-    }
-
-    /* Update the FRR stack pointers to point to the newly added FRR */
-    ARCH_DEP( vstore4 )( frrnext, (frrstak + 12) & ADDRESS_MAXWRAP( regs ), USE_PRIMARY_SPACE, regs );
-
-    /* Return with the FRRSPARM area address in r1 per the assist documentation  */
-    regs->GR_L(r1) = (frrnext + FRRSPARM) & ADDRESS_MAXWRAP( regs );
-
-    /* Initialize (clear) the rest of the FRR stack */
-    clear_vaddr = (frrnext + 8) & ADDRESS_MAXWRAP( regs );
-    len = 256;
-    size = frrsize;
-    while (size)
-    {
-        if (len > size) len = size;
-        ARCH_DEP( vstorec )( zeros, len-1, clear_vaddr, 0, regs );
-        size        -= len;
-        clear_vaddr += len;
-        clear_vaddr &= ADDRESS_MAXWRAP( regs );
-    }
+    ARCH_DEP( vstorec )( entry, sizeof(entry) - 1, next, space, regs );
+    if (save_extension)
+        ARCH_DEP( vstorec )( cr34, sizeof(cr34) - 1, extension, space, regs );
+    ARCH_DEP( vstore4 )( next, current_field, space, regs );
+    regs->GR_L(r1) = (next + 8) & mask;
 }
 
 
