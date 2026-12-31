@@ -48,6 +48,7 @@ static FILE *logger_syslog[2];          /* read/write ...            */
 static FILE *logger_hrdcpy;             /* Hardcopy log or zero      */
 static int   logger_hrdcpyfd;           /* Hardcopt fd or -1         */
 static char  logger_filename[MAX_PATH];
+static bool  fmhost_console_enabled;
 
 /*********************************************************************/
 /*              log_read  -  read system log                         */
@@ -264,35 +265,60 @@ static void logger_logfile_write( const void* pBuff, size_t nBytes )
  * their own whether or not to skip the date/time stamp when displaying
  * and/or logging the message.
  */
+static const char* logger_format_timestamp( char stamp[32] )
+{
+    FormatTIMEVAL( NULL, stamp, 32 );
+    stamp[19] = ' ';
+    stamp[20] = 0;
+    if (!DATESTAMPLOG)
+        return TIMESTAMPLOG ? stamp + 11 : "";
+    if (!TIMESTAMPLOG)
+        stamp[11] = 0;
+    return stamp;
+}
+
 static void logger_logfile_timestamp()
 {
-    if (!extgui) // FIXME! (see above)
+    if (!extgui)
     {
-        char stamp[32];     // "YYYY-MM-DD HH:MM:SS.uuuuuu"
-
-        FormatTIMEVAL( NULL, stamp, sizeof( stamp ));
-
-        stamp[19] = ' ';    // "YYYY-MM-DD HH:MM:SS uuuuuu"
-        stamp[20] =  0;     // "YYYY-MM-DD HH:MM:SS "
-
-        if (DATESTAMPLOG && TIMESTAMPLOG)
-        {
-            logger_logfile_write( stamp, strlen( stamp ));
-        }
-        else if (DATESTAMPLOG && !TIMESTAMPLOG)
-        {
-            stamp[11] = 0;  // "YYYY-MM-DD "
-            logger_logfile_write( stamp, strlen( stamp ));
-        }
-        else if (TIMESTAMPLOG && !DATESTAMPLOG)
-        {
-            logger_logfile_write( &stamp[11], strlen( &stamp[11] ));
-        }
-        else // neither!
-        {
-            return;
-        }
+        char stamp[32];
+        const char* prefix = logger_format_timestamp( stamp );
+        logger_logfile_write( prefix, strlen( prefix ));
     }
+}
+
+/* Host owns stderr for the lifetime of the engine. Use it for both the
+   logger and its direct fallback, independently of the optional log file. */
+DLL_EXPORT bool fmhost_write_console( const char* message, size_t length )
+{
+#if defined( __APPLE__ )
+    static bool at_line_start = true;
+    if (fmhost_console_enabled)
+    {
+        flockfile( stderr );
+        while (length)
+        {
+            const char* newline = memchr( message, '\n', length );
+            size_t count = newline ? (size_t)(newline - message) + 1 : length;
+            if (at_line_start && STAMPLOG)
+            {
+                char stamp[32];
+                fputs( logger_format_timestamp( stamp ), stderr );
+            }
+            fwrite( message, 1, count, stderr );
+            at_line_start = newline != NULL;
+            message += count;
+            length -= count;
+        }
+        fflush( stderr );
+        funlockfile( stderr );
+        return true;
+    }
+#else
+    UNREFERENCED( message );
+    UNREFERENCED( length );
+#endif
+    return false;
 }
 
 DLL_EXPORT void logger_timestamped_logfile_write( const void* pBuff, size_t nBytes )
@@ -394,6 +420,9 @@ static void* logger_thread( void* arg )
 
         obtain_lock( &logger_lock );
         {
+            if (bytes_read > 0)
+                fmhost_write_console( logger_buffer + logger_currmsg, bytes_read );
+
             /* Write log data to hardcopy file */
             if (logger_hrdcpy)
             {
@@ -513,6 +542,12 @@ DLL_EXPORT void logger_init( void )
 {
     int rc;
 
+#if defined( __APPLE__ )
+    const char* managed_console = getenv( "FMHOST_TIMESTAMPED_CONSOLE" );
+    fmhost_console_enabled = sysblk.NoUI_mode && managed_console &&
+        strcmp( managed_console, "1" ) == 0;
+#endif
+
     initialize_condition( &logger_cond );
     initialize_lock( &logger_lock );
     initialize_lock( &stamp_lock );
@@ -530,7 +565,9 @@ DLL_EXPORT void logger_init( void )
 
         /* If standard error is redirected, then use standard error
            as the log file. */
-        if (sysblk.NoUI_mode)
+        /* Host has its own console sink. A later LOG command may open
+           an independent hardcopy file. */
+        if (sysblk.NoUI_mode && !fmhost_console_enabled)
         {
             STRLCPY( logger_filename, "STDOUT redirected from command line" );
             /* Ignore standard output to the extent that it is
@@ -544,7 +581,7 @@ DLL_EXPORT void logger_init( void )
                 exit(1);
             }
         }
-        else
+        else if (!fmhost_console_enabled)
         {
             if (!isatty( STDOUT_FILENO ))
             {

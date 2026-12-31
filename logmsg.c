@@ -284,7 +284,8 @@ static void _flog_write_pipe( FILE* f, const char* msg )
         // Something went wrong or we're shutting down.
         // Write the message to the screen instead...
 
-        fprintf( f, "%s", msg );   /* (write msg to screen) */
+        if (!fmhost_write_console( msg, len ))
+            fprintf( f, "%s", msg );   /* (write msg to screen) */
 
         // PROGRAMMING NOTE: the external GUI receives messages
         // not only via its logfile stream but also via its stderr
