@@ -2990,6 +2990,135 @@ int     k, l;                           /* Integer workarea          */
 
 
 #if defined( FEATURE_DUAL_ADDRESS_SPACE )
+#if __GEN_ARCH == 370
+/* GA22-7000-10, pp. 4-11–4-15: implicit DAS traces use logical addresses
+   in the instruction's original space and are independent of the PSW key. */
+typedef struct
+{
+    int space;
+    U32 header;
+    bool enabled;
+    BYTE cpu_identity;
+} DAS_TRACE370;
+
+typedef struct
+{
+    BYTE* bytes;
+    BYTE* storage_key;
+    bool per_sa;
+} DAS_TRACE_STORE370;
+
+static DAS_TRACE_STORE370 das_trace_probe_store( REGS* regs, U32 addr,
+    int space, size_t length )
+{
+    DAS_TRACE_STORE370 store;
+    bool pending_per_sa = IS_IC_PER_SA( regs ) != 0;
+
+    store.bytes = ARCH_DEP( logical_to_main_l )( addr, space, regs,
+        ACCTYPE_WRITE_SKP, 0, length );
+    store.storage_key = regs->dat.storkey;
+    store.per_sa = IS_IC_PER_SA( regs ) != 0;
+    /* A precheck must not leave a storage-alteration event on suppression. */
+    if (!pending_per_sa)
+        OFF_IC_PER_SA( regs );
+
+    return store;
+}
+
+static U32 das_trace_probe_slot( REGS* regs, const DAS_TRACE370* trace,
+    U32* current, DAS_TRACE_STORE370* header, DAS_TRACE_STORE370* entry )
+{
+    U64 controls;
+    U32 last, next;
+    U32 tail = (trace->header + 8) & AMASK24;
+
+    *header = das_trace_probe_store( regs, trace->header, trace->space, 4 );
+    controls = fetch_dw( MADDRL( trace->header, 8, trace->space, regs,
+                                ACCTYPE_READ, 0 ) );
+    last = fetch_fw( MADDRL( tail, 4, trace->space, regs, ACCTYPE_READ, 0 ) );
+    *current = (U32)(controls >> 32);
+    next = *current + 32;
+    if (next >= last)
+        next = (U32)controls;
+    if (next & 31)
+        ARCH_DEP( program_interrupt )( regs, PGM_SPECIFICATION_EXCEPTION );
+
+    *entry = das_trace_probe_store( regs, next & AMASK24, trace->space, 32 );
+    return next;
+}
+
+static void das_trace_prepare( REGS* regs, int space, DAS_TRACE370* trace )
+{
+    U32 designation = fetch_fw( MADDRL( 84, 4, space, regs, ACCTYPE_READ, 0 ) );
+    DAS_TRACE_STORE370 header, entry;
+    U32 current;
+
+    trace->enabled = (designation & 0x80000000) != 0;
+    if (!trace->enabled)
+        return;
+    if (designation & 7)
+        ARCH_DEP( program_interrupt )( regs, PGM_SPECIFICATION_EXCEPTION );
+
+    trace->space = space;
+    trace->header = designation & 0x00FFFFF8;
+    das_trace_probe_slot( regs, trace, &current, &header, &entry );
+    trace->cpu_identity = *MADDRL( 795, 1, space, regs, ACCTYPE_READ, 0 );
+}
+
+static void das_trace_commit( REGS* regs, const DAS_TRACE370* trace, BYTE type,
+    VADR instruction_addr, bool problem, U16 pasn, U16 sasn, U32 linkage, U32 pcnum )
+{
+    BYTE data[32] = {0};
+    PSW psw;
+
+    if (!trace->enabled)
+        return;
+
+    psw = regs->psw;
+    psw.IA_L = instruction_addr & AMASK24;
+    psw.amode = 0;
+    psw.zeroilc = 0;
+    psw.states = (psw.states & ~BIT( PSW_PROB_BIT ))
+               | (problem ? BIT( PSW_PROB_BIT ) : 0);
+    STORE_DW( data, do_make_psw64( &psw, 4, 370, false ));
+    data[2] = type;
+    STORE_HW( data + 8, pasn );
+    STORE_HW( data + 10, sasn );
+    STORE_FW( data + 12, linkage );
+    data[20] = 0x80 | (regs->psw.cc << 4) | regs->psw.progmask;
+    data[21] = trace->cpu_identity;
+    STORE_FW( data + 24, pcnum );
+    /* The low 32 bits of the high-precision TOD are clock bytes 3–6. */
+    STORE_FW( data + 28, (U32)get_tod_clock( regs ));
+
+    for (;;)
+    {
+        DAS_TRACE_STORE370 header, entry;
+        U32 current, next;
+        bool committed;
+
+        /* Another CPU may have advanced the header since the early checks. */
+        next = das_trace_probe_slot( regs, trace, &current, &header, &entry );
+        current = CSWAP32( current );
+
+        OBTAIN_MAINLOCK_UNCONDITIONAL( regs );
+        committed = !cmpxchg4( &current, CSWAP32( next ), header.bytes );
+        if (committed)
+        {
+            memcpy( entry.bytes, data, sizeof(data) );
+            ARCH_DEP( or_storage_key_by_ptr )( header.storage_key, STORKEY_REF | STORKEY_CHANGE );
+            ARCH_DEP( or_storage_key_by_ptr )( entry.storage_key, STORKEY_REF | STORKEY_CHANGE );
+            if (header.per_sa || entry.per_sa)
+                ON_IC_PER_SA( regs );
+        }
+        RELEASE_MAINLOCK_UNCONDITIONAL( regs );
+
+        if (committed)
+            return;
+    }
+}
+#endif /* __GEN_ARCH == 370 */
+
 /*-------------------------------------------------------------------*/
 /* B218 PC    - Program Call                                     [S] */
 /*-------------------------------------------------------------------*/
@@ -3033,6 +3162,9 @@ VADR    retn;                           /* Return address and amode  */
 
 #if defined( FEATURE_TRACING )
 CREG    newcr12 = 0;                    /* CR12 upon completion      */
+#endif
+#if __GEN_ARCH == 370
+DAS_TRACE370 das_trace;
 #endif
 
 #if defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
@@ -3139,6 +3271,9 @@ CREG    savecr12 = 0;                   /* CR12 save                 */
     if ((ltdesig & LTD_SSLINK) == 0)
         ARCH_DEP( program_interrupt )( regs, PGM_SPECIAL_OPERATION_EXCEPTION );
 
+#if __GEN_ARCH == 370
+    das_trace_prepare( regs, USE_PRIMARY_SPACE, &das_trace );
+#endif
 #if defined( FEATURE_TRACING )
     /* Form trace entry if ASN tracing is active */
     if (regs->CR( 12 ) & CR12_ASNTRACE)
@@ -3178,6 +3313,12 @@ CREG    savecr12 = 0;                   /* CR12 save                 */
             regs->TEA = pctea;
             ARCH_DEP( program_interrupt )( regs, PGM_LX_TRANSLATION_EXCEPTION );
         }
+
+#if __GEN_ARCH == 370
+        /* A valid S/370 linkage entry has seven reserved bits before the 24-bit origin. */
+        if (lte & DAS_370_RESERVED_HIGH)
+            ARCH_DEP( program_interrupt )( regs, PGM_PC_TRANSLATION_SPECIFICATION_EXCEPTION );
+#endif
 
         /* Extract the entry table origin and length from the LTE */
         eto = lte & LTE_ETO;
@@ -3411,6 +3552,13 @@ CREG    savecr12 = 0;                   /* CR12 save                 */
         pstd = regs->CR( 1 );
 
     } /* end if (PC-cp) */
+
+#if __GEN_ARCH == 370
+    das_trace_commit( regs, &das_trace, 0x90, ete[1] & ETE1_EIA,
+        (ete[1] & ETE1_PROB) != 0, pasn ? pasn : oldpasn, oldpasn,
+        (PSW_IA_FROM_IP( regs, 0 ) & AMASK24) | PROBSTATE( &regs->psw ),
+        effective_addr2 & AMASK24 );
+#endif
 
     /* Perform basic or stacking program call */
     if ((ete[4] & ETE4_T) == 0)
@@ -3995,6 +4143,9 @@ int     ssevent = 0;                    /* 1=space switch event      */
 #if defined( FEATURE_TRACING )
 CREG    newcr12 = 0;                    /* CR12 upon completion      */
 #endif
+#if __GEN_ARCH == 370
+DAS_TRACE370 das_trace;
+#endif
 
     SIE_XC_INTERCEPT( regs );
 
@@ -4028,6 +4179,9 @@ CREG    newcr12 = 0;                    /* CR12 upon completion      */
     /* Extract the ASN from R1 register bits 16-31 */
     pasn = regs->GR_LHL( r1 );
 
+#if __GEN_ARCH == 370
+    das_trace_prepare( regs, USE_PRIMARY_SPACE, &das_trace );
+#endif
 #if defined( FEATURE_TRACING )
     /* Build trace entry if ASN tracing is on */
     if (regs->CR( 12 ) & CR12_ASNTRACE)
@@ -4174,6 +4328,20 @@ CREG    newcr12 = 0;                    /* CR12 upon completion      */
             ssevent = 2; /* maybe, if PER is pending */
         }
 
+    } /* end of PT space-switch checks */
+    else
+    {
+        /* For PT-cp or PTI-cp use current primary STD or ASCE */
+        pstd = regs->CR( 1 );
+    }
+
+#if __GEN_ARCH == 370
+    das_trace_commit( regs, &das_trace, 0xA0, ia, prob != 0, pasn, 0,
+        (U32)oldpasn << 16, 0 );
+#endif
+
+    if (pasn != oldpasn)
+    {
         /* Load new primary STD or ASCE into control register 1 */
         regs->CR( 1 ) = pstd;
 
@@ -4191,11 +4359,6 @@ CREG    newcr12 = 0;                    /* CR12 upon completion      */
             regs->CR_H( 4 ) = aste[11];
         }
     } /* end if (PT-ss or PTI-ss) */
-    else
-    {
-        /* For PT-cp or PTI-cp use current primary STD or ASCE */
-        pstd = regs->CR( 1 );
-    }
 
 #if defined( FEATURE_TRACING )
     /* Update trace table address if ASN tracing is on */
@@ -4708,6 +4871,12 @@ int     ssevent = 0;                    /* 1=space switch event      */
     )
         ARCH_DEP( program_interrupt )( regs, PGM_SPECIAL_OPERATION_EXCEPTION );
 
+#if __GEN_ARCH == 370
+    /* S/370 DAS defines only primary and secondary operand spaces. */
+    if (mode > 1)
+        ARCH_DEP( program_interrupt )( regs, PGM_SPECIFICATION_EXCEPTION );
+#endif
+
     /* Privileged operation exception if setting home-space
        mode while in problem state */
     if (mode == 3 && PROBSTATE( &regs->psw ))
@@ -4977,8 +5146,13 @@ RADR    n;                              /* Prefix value              */
         /* Load new prefix value from operand address */
         n = ARCH_DEP( vfetch4 )( effective_addr2, b2, regs );
 
-        /* Isolate bits 1-19 for ESA/390 or 1-18 for ESAME of new prefix value */
+#if __GEN_ARCH == 370
+        /* System/370 SET PREFIX takes operand bits 8-19. */
+        n &= 0x00FFF000;
+#else
+        /* Isolate bits 1-19 for ESA/390 or 1-18 for ESAME. */
         n &= PX_MASK;
+#endif
 
         /* Program check if prefix is invalid absolute address */
         if (n > regs->mainlim)
@@ -5049,6 +5223,9 @@ U16     ax;                             /* Authorization index       */
 #if defined( FEATURE_TRACING )
 CREG    newcr12 = 0;                    /* CR12 upon completion      */
 #endif
+#if __GEN_ARCH == 370
+DAS_TRACE370 das_trace;
+#endif
 
     UNREFERENCED( r2 );
     SIE_XC_INTERCEPT( regs );
@@ -5066,6 +5243,10 @@ CREG    newcr12 = 0;                    /* CR12 upon completion      */
     /* Load the new ASN from R1 register bits 16-31 */
     sasn = regs->GR_LHL( r1 );
 
+#if __GEN_ARCH == 370
+    das_trace_prepare( regs, SPACE_BIT( &regs->psw ) ? USE_SECONDARY_SPACE : USE_PRIMARY_SPACE,
+        &das_trace );
+#endif
 #if defined( FEATURE_TRACING )
     /* Form trace entry if ASN tracing is on */
     if (regs->CR( 12 ) & CR12_ASNTRACE)
@@ -5143,6 +5324,10 @@ CREG    newcr12 = 0;                    /* CR12 upon completion      */
 
     } /* end if (SSAR-ss or SSAIR-ss) */
 
+#if __GEN_ARCH == 370
+    das_trace_commit( regs, &das_trace, 0xB0, PSW_IA_FROM_IP( regs, 0 ),
+        PROBSTATE( &regs->psw ), regs->CR_LHL( 4 ), sasn, regs->CR_LHL( 3 ), 0 );
+#endif
 #if defined( FEATURE_TRACING )
     /* Update trace table address if ASN tracing is on */
     if (regs->CR( 12 ) & CR12_ASNTRACE)
@@ -5734,13 +5919,15 @@ bool    quiesce = false;                /* Set Key should quiesce    */
     else // (not multi-block)
     {
         fc = 1;
-        /* Convert real address to absolute address */
-        pageaddr = APPLY_PREFIXING( pageaddr, regs->PX );
     }
 #endif
 
-    /* Wrap address according to addressing mode */
+    /* A single-frame operand is a real address; EDAT multi-block uses absolute addresses. */
     pageaddr &= ADDRESS_MAXWRAP_E( regs );
+#if defined( FEATURE_008_ENHANCED_DAT_FACILITY_1 )
+    if (!multi_block)
+#endif
+        pageaddr = APPLY_PREFIXING( pageaddr, regs->PX );
 
     PERFORM_SERIALIZATION( regs );
     PERFORM_CHKPT_SYNC( regs );
