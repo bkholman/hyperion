@@ -1907,6 +1907,9 @@ struct DEVBLK {                         /* Device configuration block*/
         int     ckdcurkl;               /* Current record key length */
         int     ckdorient;              /* Current orientation       */
         int     ckdcuroper;             /* Curr op: read=6, write=5  */
+        U32     ckdlogbytes;            /* 3350 bytes read/searched   */
+        U16     ckdlogseeks;            /* 3350 access motions        */
+        BYTE    ckdsetsector;           /* Pending angular sector     */
         BYTE    ckdfcwrk[CKD_RECHDR_SIZE];/* data for 1st read count */
         BYTE    ckdxcode;               /* extended code             */
         U16     ckdcurdl;               /* Current record data length*/

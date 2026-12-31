@@ -1298,6 +1298,17 @@ PSA_3XX *psa;                           /* -> Prefixed storage area  */
             case CHP_TYPE_BYTE:
                 chanid = CHANNEL_MPX;
                 break;
+            case CHP_TYPE_EIO:
+                /* Emulated paths act as block multiplexors on the 3033. */
+                if (regs->cpumodel != 0x3033)
+                {
+                    chanid = CHANNEL_BMX;
+                    break;
+                }
+                /* fall through */
+            case CHP_TYPE_BLOCK:
+                chanid = (regs->CR_L(0) & CR0_BMPX) ? CHANNEL_BMX : CHANNEL_SEL;
+                break;
             default:
                 chanid = CHANNEL_BMX;
                 break;
@@ -1364,14 +1375,12 @@ int     cc = 0;                         /* Returned condition code   */
 /* TEST I/O                                                          */
 /*-------------------------------------------------------------------*/
 int
-testio (REGS *regs, DEVBLK *dev, BYTE ibyte)
+testio (REGS *regs, DEVBLK *dev, bool combine_pci)
 {
     int     cc;                         /* Condition code            */
     IRB     irb;                        /* Interrupt request block   */
     IOINT*  ioint;                      /* -> I/O interrupt          */
     SCSW*   scsw;                       /* -> SCSW                   */
-
-    UNREFERENCED(ibyte);
 
     OBTAIN_INTLOCK( regs );
     {
@@ -1389,29 +1398,31 @@ testio (REGS *regs, DEVBLK *dev, BYTE ibyte)
             }
             else if (IOPENDING(dev))
             {
-                /* Issue TEST SUBCHANNEL */
-                cc = test_subchan_locked (regs, dev, &irb, &ioint, &scsw);
-
-                if (cc)         /* Status incomplete */
-                    cc = 2;
-                else            /* Status pending */
+                OBTAIN_IOINTQLK();
                 {
-                    cc = 1;     /* CSW stored */
-
-                    OBTAIN_IOINTQLK();
+                    /* Collect pending status, which normally selects PCI first. */
+                    cc = test_subchan_locked(regs, dev, &irb, &ioint, &scsw);
+                    if (cc)
+                        cc = 2; /* Status incomplete */
+                    else
                     {
-                        /* Dequeue the interrupt */
-                        DEQUEUE_IO_INTERRUPT_QLOCKED( ioint );
+                        /* TIO after completion collects the ending CSW with
+                           any uncollected PCI, leaving attention separate. */
+                        if (combine_pci && ioint == &dev->pciioint &&
+                            (dev->scsw.flag3 & (SCSW3_SC_SEC | SCSW3_SC_PEND)) ==
+                            (SCSW3_SC_SEC | SCSW3_SC_PEND))
+                        {
+                            BYTE pci_status = irb.scsw.chanstat;
 
-                        /* Store the channel status word at PSA+X'40' */
-                        store_scsw_as_csw( regs, &irb.scsw );
+                            test_subchan_locked(regs, dev, &irb, &ioint, &scsw);
+                            irb.scsw.chanstat |= pci_status;
+                        }
 
-                        /* Cleanup after SCSW */
-                        subchannel_interrupt_queue_cleanup( dev );
-                        UPDATE_IC_IOPENDING_QLOCKED();
+                        store_scsw_as_csw(regs, &irb.scsw);
+                        cc = 1;
                     }
-                    RELEASE_IOINTQLK();
                 }
+                RELEASE_IOINTQLK();
             }
             else
                 cc = 0;         /* Available */
@@ -1438,26 +1449,86 @@ testio (REGS *regs, DEVBLK *dev, BYTE ibyte)
 /*-------------------------------------------------------------------*/
 /* HALT I/O                                                          */
 /*-------------------------------------------------------------------*/
-int haltio( REGS *regs, DEVBLK *dev, BYTE ibyte )
+static void store_partial_csw(REGS *regs, BYTE unitstat, BYTE chanstat)
+{
+    PSA_3XX *psa = (PSA_3XX *)(regs->mainstor + regs->PX);
+
+    psa->csw[4] = unitstat;
+    psa->csw[5] = chanstat;
+}
+
+/* INTLOCK serializes a completed operation with selection of its
+   channel for HIO.  Nonzero emulated channels and explicit block
+   paths carry burst transfers.  If the engine has scheduled several
+   devices concurrently, the addressed unit determines the selection. */
+static DEVBLK *find_s370_burst(REGS *regs, U16 chan)
+{
+    DEVBLK *burst = NULL;
+
+    if (!chan)
+        return NULL;
+
+    for (DEVBLK *dev = sysblk.firstdev; dev; dev = dev->nextdev)
+    {
+        if ((dev->devnum & 0xff00) != chan || dev->chanset != regs->chanset)
+            continue;
+
+        OBTAIN_DEVLOCK(dev);
+        bool active = IS_DEV(dev) && (dev->pmcw.flag5 & PMCW5_V) &&
+            (dev->chptype[0] == CHP_TYPE_BLOCK || dev->chptype[0] == CHP_TYPE_EIO ||
+             dev->chptype[0] == CHP_TYPE_UNDEF) &&
+            dev->busy && !dev->startpending && !dev->suspended &&
+            (dev->scsw.flag3 & SCSW3_AC_DEVAC)
+#if defined(OPTION_SHARED_DEVICES)
+            && dev->shioactive == DEV_SYS_LOCAL
+#endif
+            ;
+        RELEASE_DEVLOCK(dev);
+
+        if (active)
+        {
+            if (burst)
+                return NULL;
+            burst = dev;
+        }
+    }
+
+    return burst;
+}
+
+int haltio(REGS *regs, U16 devnum, BYTE ibyte)
 {
     int       cc;                       /* Condition code            */
     PSA_3XX*  psa;                      /* -> Prefixed storage area  */
+    DEVBLK*   dev = NULL;
 
-    UNREFERENCED( ibyte );
-
-    if (dev->ccwtrace)
+    OBTAIN_INTLOCK(regs);
     {
-        if (sysblk.traceFILE)
-            tf_1329( dev );
-        else
-            // "%1d:%04X CHAN: halt I/O"
-            WRMSG( HHC01329, "I", LCSS_DEVNUM );
-    }
-
-    OBTAIN_INTLOCK( regs );
-    {
-        OBTAIN_DEVLOCK( dev );
+        if (regs->chanset != 0xffff)
         {
+            if (!(ibyte & 1))
+                dev = find_s370_burst(regs, devnum & 0xff00);
+            if (!dev)
+                dev = find_device_by_devnum(regs->chanset, devnum);
+        }
+        if (!dev)
+        {
+            RELEASE_INTLOCK(regs);
+            return 3;
+        }
+
+        OBTAIN_DEVLOCK(dev);
+        {
+            if (dev->ccwtrace)
+            {
+                if (sysblk.traceFILE)
+                    tf_1329(dev);
+                else
+                    WRMSG(HHC01329, "I", LCSS_DEVNUM); /* CHAN: halt I/O */
+            }
+
+            dev->hoc = HOC_HIO_HDV;
+
             /* Test device status and set condition code */
             if (dev->busy
                 /* CTCE devices need dev->hnd->halt to always be called
@@ -1471,9 +1542,7 @@ int haltio( REGS *regs, DEVBLK *dev, BYTE ibyte )
                 if (dev->hnd->halt != NULL)
                 {
                     dev->hnd->halt( dev );
-                    psa = (PSA_3XX*)( regs->mainstor + regs->PX );
-                    psa->csw[4] = 0;    /*  Store partial CSW   */
-                    psa->csw[5] = 0;
+                    store_partial_csw(regs, 0, 0);
                     cc = 1;             /*  CC1 == CSW stored   */
                 }
                 else
@@ -1485,27 +1554,28 @@ int haltio( REGS *regs, DEVBLK *dev, BYTE ibyte )
                     dev->scsw.flag2 |= SCSW2_AC_HALT;
 
                     /* Clear pending interrupts */
+                    OBTAIN_IOINTQLK();
+                    {
+                        DEQUEUE_IO_INTERRUPT_QLOCKED( &dev->pciioint  );
+                        DEQUEUE_IO_INTERRUPT_QLOCKED( &dev->ioint     );
+                        DEQUEUE_IO_INTERRUPT_QLOCKED( &dev->attnioint );
 
-                    DEQUEUE_IO_INTERRUPT_QLOCKED( &dev->pciioint  );
-                    DEQUEUE_IO_INTERRUPT_QLOCKED( &dev->ioint     );
-                    DEQUEUE_IO_INTERRUPT_QLOCKED( &dev->attnioint );
+                        dev->pciscsw.flag3  &= ~(SCSW3_SC_ALERT |
+                                                 SCSW3_SC_PRI   |
+                                                 SCSW3_SC_SEC   |
+                                                 SCSW3_SC_PEND);
 
-                    dev->pciscsw.flag3  &= ~(SCSW3_SC_ALERT |
-                                             SCSW3_SC_PRI   |
-                                             SCSW3_SC_SEC   |
-                                             SCSW3_SC_PEND);
+                        dev->scsw.flag3     &= ~(SCSW3_SC_ALERT |
+                                                 SCSW3_SC_PRI   |
+                                                 SCSW3_SC_SEC   |
+                                                 SCSW3_SC_PEND);
 
-                    dev->scsw.flag3     &= ~(SCSW3_SC_ALERT |
-                                             SCSW3_SC_PRI   |
-                                             SCSW3_SC_SEC   |
-                                             SCSW3_SC_PEND);
-
-                    dev->attnscsw.flag3 &= ~(SCSW3_SC_ALERT |
-                                             SCSW3_SC_PRI   |
-                                             SCSW3_SC_SEC   |
-                                             SCSW3_SC_PEND);
-
-                    subchannel_interrupt_queue_cleanup( dev );
+                        dev->attnscsw.flag3 &= ~(SCSW3_SC_ALERT |
+                                                 SCSW3_SC_PRI   |
+                                                 SCSW3_SC_SEC   |
+                                                 SCSW3_SC_PEND);
+                    }
+                    RELEASE_IOINTQLK();
                 }
             }
             else if (!IOPENDING( dev ) && dev->ctctype != CTC_LCS)
@@ -1513,8 +1583,9 @@ int haltio( REGS *regs, DEVBLK *dev, BYTE ibyte )
                 /* Set condition code 1 */
                 cc = 1;
 
-                /* Store the channel status word at PSA+X'40' */
-                store_scsw_as_csw( regs, &dev->scsw );
+                /* An idle halt supplies status only.  Preserve the
+                   command address and residual from the previous CSW. */
+                store_partial_csw(regs, 0, 0);
 
                 if (dev->ccwtrace)
                 {
@@ -1553,16 +1624,14 @@ int haltio( REGS *regs, DEVBLK *dev, BYTE ibyte )
             }
 
             /* Update interrupt status */
-            subchannel_interrupt_queue_cleanup( dev );
-            UPDATE_IC_IOPENDING_QLOCKED();
+            subchannel_interrupt_queue_cleanup(dev);
+            UPDATE_IC_IOPENDING();
         }
-        RELEASE_DEVLOCK( dev );
+        RELEASE_DEVLOCK(dev);
     }
-    RELEASE_INTLOCK( regs );
+    RELEASE_INTLOCK(regs);
 
-    /* Return the condition code */
     return cc;
-
 } /* end function haltio */
 
 
@@ -4360,7 +4429,7 @@ ARCH_DEP( device_attention )( DEVBLK* dev, BYTE unitstat )
 /*      valid, all other ORB parameters are set to zero.             */
 /*-------------------------------------------------------------------*/
 int
-ARCH_DEP(startio) (REGS *regs, DEVBLK *dev, ORB *orb)
+ARCH_DEP(startio) (REGS *regs, DEVBLK *dev, ORB *orb, bool synchronous)
 {
 int     rc;                             /* Return code               */
 
@@ -4415,7 +4484,30 @@ int     rc;                             /* Return code               */
             return 2;
         }
 
+#if defined(FEATURE_S370_CHANNEL)
+        /* Synchronous SIO reports a first-fetch failure, initial TIC,
+           or zero count in the status halfword before starting a unit.
+           Pending status and a busy device have already been handled. */
+        if (synchronous)
+        {
+            BYTE code, flags, chanstat = 0;
+            U32 addr, count;
+
+            ARCH_DEP(fetch_ccw)(dev, orb->flag4 & ORB4_KEY, 0,
+                fetch_fw(orb->ccwaddr), &code, &addr, &flags, &count, &chanstat);
+            if (!chanstat && (IS_CCW_TIC(code) || !count))
+                chanstat = CSW_PROGC;
+            if (chanstat)
+            {
+                store_partial_csw(regs, 0, chanstat);
+                RELEASE_DEVLOCK(dev);
+                return 1;
+            }
+        }
+#endif
+
         /* Ensure clean status flag bits */
+        dev->s370start          = synchronous;
         dev->suspended          = 0;
         dev->pending            = 0;
         dev->pcipending         = 0;

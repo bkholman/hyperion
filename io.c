@@ -618,7 +618,7 @@ ORB     orb;                            /* Operation request block   */
     dev->pmcw.lpm = orb.lpm;
 
     /* Start the channel program and set the condition code */
-    regs->psw.cc = ARCH_DEP( startio )( regs, dev, &orb );
+    regs->psw.cc = ARCH_DEP( startio )( regs, dev, &orb, false );
 
     regs->siocount++;
 
@@ -1108,7 +1108,7 @@ BYTE    ccwkey;                         /* Bits 0-3=key, 4=suspend   */
 
     /* If CSW pending, drain interrupt and present the CSW */
     if (IOPENDING(dev) &&
-        testio(regs, dev, inst[1]) == 1)
+        testio(regs, dev, false) == 1)
         regs->psw.cc = 1;
 
     /* Else, if RIO, resume the subchannel operation */
@@ -1135,13 +1135,12 @@ BYTE    ccwkey;                         /* Bits 0-3=key, 4=suspend   */
          * mode, not releasing the CPU until the first CCW has been
          * validated
          */
-        dev->s370start = (inst[1] == 0x00 ||
-                          (inst[1] == 0x01 &&
-                           (dev->chptype[0] == CHP_TYPE_UNDEF ||
-                            dev->chptype[0] == CHP_TYPE_BYTE)));
+        bool synchronous = inst[1] == 0x00 ||
+            (inst[1] == 0x01 && (dev->chptype[0] == CHP_TYPE_UNDEF ||
+                                 dev->chptype[0] == CHP_TYPE_BYTE));
 
         /* Go start the I/O operation */
-        regs->psw.cc = ARCH_DEP(startio) (regs, dev, &orb);
+        regs->psw.cc = ARCH_DEP(startio)(regs, dev, &orb, synchronous);
     }
 
     if (regs->psw.cc > 1)
@@ -1178,7 +1177,7 @@ DEVBLK *dev;                            /* -> device block for SIO   */
     }
 
     /* Test the device and set the condition code */
-    regs->psw.cc = testio (regs, dev, inst[1]);
+    regs->psw.cc = testio(regs, dev, !(inst[1] & 1));
 
     if (regs->psw.cc != 0)
         PTIO(ERR,"*TIO");
@@ -1200,7 +1199,6 @@ DEF_INST(halt_io)
 {
 int     b2;                             /* Base of effective addr    */
 VADR    effective_addr2;                /* Effective address         */
-DEVBLK *dev;                            /* -> device block for SIO   */
 
     S(inst, regs, b2, effective_addr2);
 
@@ -1209,18 +1207,8 @@ DEVBLK *dev;                            /* -> device block for SIO   */
     SIE_INTERCEPT(regs);
     PTIO(IO,"HIO");
 
-    /* Locate the device block */
-    if(regs->chanset == 0xFFFF
-      || !(dev = find_device_by_devnum (regs->chanset,effective_addr2)) )
-    {
-        PTIO(ERR,"*HIO");
-        regs->psw.cc = 3;
-        return;
-    }
-
-    /* Test the device and set the condition code */
-    dev->hoc = HOC_HIO_HDV;
-    regs->psw.cc = haltio (regs, dev, inst[1]);
+    /* HIO can select the active burst rather than the addressed unit. */
+    regs->psw.cc = haltio(regs, effective_addr2 & 0xffff, inst[1]);
 
     if (regs->psw.cc != 0)
         PTIO(ERR,"*HIO");
@@ -1313,26 +1301,27 @@ int     i;
 
     effective_addr2 &= 0xFFFF;
 
-    /* Hercules has as many channelsets as CSS's */
-    if(effective_addr2 >= FEATURE_LCSS_MAX)
-    {
-        PTIO(ERR,"*CONCS");
-        regs->psw.cc = 3;
-        return;
-    }
+    OBTAIN_INTLOCK(regs);
 
-    /* If the addressed channel set is currently connected
-       then return with cc0 */
-    if(regs->chanset == effective_addr2)
+    /* Retain the current connection only if it is the requested set. */
+    if (regs->chanset == effective_addr2 && regs->chanset != 0xFFFF)
     {
+        RELEASE_INTLOCK(regs);
         regs->psw.cc = 0;
         return;
     }
 
-    /* Disconnect channel set */
     regs->chanset = 0xFFFF;
 
-    OBTAIN_INTLOCK(regs);
+    /* Hercules has as many channel sets as CSSs.  A failed selection
+       still leaves the requesting CPU disconnected. */
+    if (effective_addr2 >= FEATURE_LCSS_MAX)
+    {
+        RELEASE_INTLOCK(regs);
+        PTIO(ERR,"*CONCS");
+        regs->psw.cc = 3;
+        return;
+    }
 
     /* If the addressed channelset is connected to another
        CPU then return with cc1 */
@@ -1376,6 +1365,8 @@ int     i;
     SIE_INTERCEPT(regs);
     PTIO(IO,"DISCS");
 
+    effective_addr2 &= 0xFFFF;
+
     /* Hercules has as many channelsets as CSS's */
     if(effective_addr2 >= FEATURE_LCSS_MAX)
     {
@@ -1384,16 +1375,16 @@ int     i;
         return;
     }
 
-    /* If the addressed channel set is currently connected
-       then disconect channel set and return with cc0 */
-    if(regs->chanset == effective_addr2 && regs->chanset != 0xFFFF)
+    OBTAIN_INTLOCK(regs);
+
+    /* Disconnect the caller's own set even if this CPU is running. */
+    if (regs->chanset == effective_addr2)
     {
         regs->chanset = 0xFFFF;
+        RELEASE_INTLOCK(regs);
         regs->psw.cc = 0;
         return;
     }
-
-    OBTAIN_INTLOCK(regs);
 
     /* If the addressed channelset is connected to another
        CPU then return with cc0 */

@@ -2645,7 +2645,7 @@ do {                                                                  \
 /*-------------------------------------------------------------------*/
 
 /* Functions in module channel.c */
-int  ARCH_DEP( startio ) (REGS *regs, DEVBLK *dev, ORB *orb);
+int  ARCH_DEP( startio ) (REGS *regs, DEVBLK *dev, ORB *orb, bool synchronous);
 
 void *s370_execute_ccw_chain (void *dev);
 void *s390_execute_ccw_chain (void *dev);
@@ -2653,12 +2653,12 @@ void *z900_execute_ccw_chain (void *dev);
 
 int  stchan_id (REGS *regs, U16 chan);
 int  testch (REGS *regs, U16 chan);
-int  testio (REGS *regs, DEVBLK *dev, BYTE ibyte);
+int  testio (REGS *regs, DEVBLK *dev, bool combine_pci);
 int  test_subchan (REGS *regs, DEVBLK *dev, IRB *irb);
 int  cancel_subchan (REGS *regs, DEVBLK *dev);
 void clear_subchan (REGS *regs, DEVBLK *dev);
 int  halt_subchan (REGS *regs, DEVBLK *dev);
-int  haltio (REGS *regs, DEVBLK *dev, BYTE ibyte);
+int  haltio (REGS *regs, U16 devnum, BYTE ibyte);
 int  resume_subchan (REGS *regs, DEVBLK *dev);
 
 int  ARCH_DEP( present_io_interrupt ) (REGS *regs, U32 *ioid, U32 *ioparm, U32 *iointid, BYTE *csw, DEVBLK** pdev );
