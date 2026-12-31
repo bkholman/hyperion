@@ -485,11 +485,14 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
         logical_port = (unsigned short)(aux2 & 0xffff);
         native_port = development_ports ? development_service_port (logical_port) : logical_port;
 
-        /* MainOS HTTPD 4.5.1 binds to INADDR_ANY. Translate only its
-           configured port, only in managed mode with the loopback guard on. */
-        if (loopback_only && i == AF_INET && aux1 == INADDR_ANY && logical_port == mainos_rest_port) {
-            const char* rest = getenv ("FMHOST_MAINOS_REST");
-            if (rest && strcmp (rest, "1") == 0) aux1 = INADDR_LOOPBACK;
+        /* Managed MainOS uses the same wildcard service configuration
+           on Mac and FPGA. Only its file-service ports map to Mac loopback. */
+        if (loopback_only && i == AF_INET && aux1 == INADDR_ANY &&
+            (logical_port == mainos_rest_port || logical_port == mainos_ufs_ftp_port ||
+             (logical_port >= mainos_ufs_ftp_passive_first &&
+              logical_port <= mainos_ufs_ftp_passive_last))) {
+            const char* managed_services = getenv ("FMHOST_MAINOS_REST");
+            if (managed_services && strcmp (managed_services, "1") == 0) aux1 = INADDR_LOOPBACK;
         }
 
         if ((loopback_only && !guest_ipv4_loopback (i, aux1)) ||
