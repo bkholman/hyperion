@@ -609,7 +609,6 @@ U32   code;
             U32     headsize;
             U32     bodysize;
             struct ipl_parameter_block  ipb;
-            int     lopasize;
 
             /* Program check if running problem state. */
             PRIV_CHECK(regs);
@@ -636,12 +635,8 @@ U32   code;
             /* Setup head and body values common to all. */
             ipb.hdr.version = IPL_MAX_SUPPORTED_VERSION;
             headsize = sizeof(ipb.hdr);
-            memset(ipb.common.loadparm, 0x40, sizeof(ipb.common.loadparm));  /* EBCDIC spaces */
-            lopasize = strlen(sysblk.loadparm);
-            if (lopasize)
-            {
-                str_host_to_guest(ipb.common.loadparm, sysblk.loadparm, lopasize);
-            }
+            str_host_to_guest((const BYTE*)sysblk.loadparm, ipb.common.loadparm,
+                              sizeof(ipb.common.loadparm));
             /* Setup head and body values specific to CCW. */
             bodysize = sizeof(ipb.ccw);
             STORE_FW(&ipb.hdr.len, (headsize + bodysize));
