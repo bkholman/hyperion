@@ -323,8 +323,7 @@ dist_pkgdata_DATA = \
     tapeconv.jcl    \
     TMOUNT.txt      \
     CMPSC.txt       \
-    zzsacard.bin    \
-    CCKD.JCL.Jan2025.XMI.Updated.zip
+    zzsacard.bin
 
 EXTRA_DIST = \
     bldlvlck        \
