@@ -73,7 +73,10 @@ enum {
     mainos_ftp_port = 24521,
     mainos_ftp_passive_first = 24530,
     mainos_ftp_passive_last = 24729,
+    mainos_ufs_ftp_port = 24825,
     mainos_rest_port = 24831,
+    mainos_ufs_ftp_passive_first = 24840,
+    mainos_ufs_ftp_passive_last = 24856,
     development_port_offset = 1000
 };
 
@@ -84,8 +87,9 @@ static unsigned short guest_peer_port [Ccom];
 
 static unsigned short development_service_port (unsigned short port)
 {
-    if (port == mainos_ftp_port || port == mainos_rest_port ||
-        (port >= mainos_ftp_passive_first && port <= mainos_ftp_passive_last))
+    if (port == mainos_ftp_port || port == mainos_ufs_ftp_port || port == mainos_rest_port ||
+        (port >= mainos_ftp_passive_first && port <= mainos_ftp_passive_last) ||
+        (port >= mainos_ufs_ftp_passive_first && port <= mainos_ufs_ftp_passive_last))
         return port + development_port_offset;
     return 0;
 }
