@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: QPL-1.0
+# Copyright 2026 Dezota LLC
+#
+# Compare a long field with itself using CLCL 4,4. Save the aliased register pair.
+# Then compare two empty fields with nonzero high address bytes.
+# Save both resulting register pairs before loading the disabled-wait PSW.
+
+r 0=0000000000000200
+r 68=0002000000000BAD
+r 200=984503000F4490450320984703100F469047033082000280
+r 280=0002000000000000
+r 300=AA00040000010000
+r 310=AA00050000000000BB00060000000000
+restart
+pause 1
+r 320.8
+r 330.10
+quit
