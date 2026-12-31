@@ -337,7 +337,7 @@
 #define ASTE_LT_DESIGNATOR(_aste)   ((_aste)[3])
 
 #define SAEVENT_BIT             STD_SAEVENT
-#define SSEVENT_BIT             STD_SSEVENT
+#define SSEVENT_BIT             STD_370_SSEVENT
 #define SSGROUP_BIT             STD_GROUP
 
 #define PSA                     PSA_3XX

@@ -2663,7 +2663,20 @@ IPRINT_ROUT2( c6_x, [1] & 0x0F )
 IPRINT_ROUT2( c8_x, [1] & 0x0F )
 IPRINT_ROUT2( cc_x, [1] & 0x0F )
 IPRINT_ROUT2( e3xx, [5] )
-IPRINT_ROUT2( e5xx, [1] )
+
+int iprint_ASMFMT_e5xx( int arch_mode, BYTE inst[], char unused[], char* prtbuf )
+{
+    if (arch_mode == ARCH_370_IDX)
+    {
+        if (inst[1] == 0x02)
+            return iprint_ASMFMT_SSE( NULL, inst, "FIX PAGE\0fix_page", prtbuf );
+        if (inst[1] == 0x0a)
+            return iprint_ASMFMT_SSE( NULL, inst,
+                "TRACE INITIAL SRB DISPATCH\0trace_initial_srb_dispatch", prtbuf );
+    }
+    ROUTE_IPRINT( arch_mode, e5xx, [1] );
+}
+
 IPRINT_ROUT2( e7xx, [5] )
 //IPRINT_ROUT2( e6xx, [1] )       // (see 'iprint_ASMFMT_e6xx' function)
 IPRINT_ROUT2( ebxx, [5] )
@@ -7849,6 +7862,32 @@ static INSTR_FUNC runtime_opcode_ed________xx[NUM_GEN_ARCHS][256];
 #if defined( OPTION_OPTINST ) && !defined( OPTION_NO_E3_OPTINST )
 static INSTR_FUNC runtime_opcode_e3_0______xx[NUM_GEN_ARCHS][256];
 #endif
+
+/* The stopped Host disassembly view labels instructions using the
+   live dispatch table, including operation exceptions installed by
+   disabled facilities. The legacy U and trace formatters keep their
+   existing catalog behavior. */
+DLL_EXPORT bool s370_instruction_available( const BYTE inst[6] )
+{
+#if defined( _370 )
+    INSTR_FUNC handler;
+    switch (inst[0])
+    {
+        case 0xe3: handler = runtime_opcode_e3________xx[ARCH_370_IDX][inst[5]]; break;
+        case 0xe6: handler = runtime_opcode_e6xx______xx[ARCH_370_IDX][inst[1]]; break;
+        case 0xe7: handler = runtime_opcode_e7________xx[ARCH_370_IDX][inst[5]]; break;
+        case 0xeb: handler = runtime_opcode_eb________xx[ARCH_370_IDX][inst[5]]; break;
+        case 0xec: handler = runtime_opcode_ec________xx[ARCH_370_IDX][inst[5]]; break;
+        case 0xed: handler = runtime_opcode_ed________xx[ARCH_370_IDX][inst[5]]; break;
+        default:   handler = runtime_opcode_xxxx[ARCH_370_IDX][fetch_hw( inst )]; break;
+    }
+    return handler && handler != operation_exception && handler != s370_operation_exception
+        && !s370_disabled_opcode( handler );
+#else
+    UNREFERENCED( inst );
+    return false;
+#endif
+}
 
 /*-------------------------------------------------------------------*/
 /*                Opcode Table Replacement Functions                 */

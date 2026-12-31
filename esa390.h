@@ -625,6 +625,7 @@ typedef struct DAT  DAT;
 
 #define STD_370_STL     0xFF000000      /* 370 segment table length  */
 #define STD_370_STO     0x00FFFFC0      /* 370 segment table origin  */
+#define DAS_370_RESERVED_HIGH 0x7F000000 /* Reserved address bits 1-7 in AFTE, LTD and LTE */
 #define STD_370_SSEVENT 0x00000001      /* 370 space switch event    */
 
 /*-------------------------------------------------------------------*/

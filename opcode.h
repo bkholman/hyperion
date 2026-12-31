@@ -1835,56 +1835,33 @@ do {                                                                  \
     /* Program check if r1 is not 0, 2, 4, or 6 */
     #define HFPREG_CHECK(_r, _regs)                                                 \
                                                                                     \
-        if (0                                                                       \
-            || !((_regs)->CR(0) & CR0_AFP)                                          \
-            || (SIE_MODE((_regs)) && !(HOST(_regs)->CR(0) & CR0_AFP))               \
-        )                                                                           \
+        if (ARCH_370_IDX == sysblk.arch_mode                                        \
+            && !FACILITY_ENABLED_ARCH( HERC_370_EXTENSION, ARCH_370_IDX ))          \
         {                                                                           \
-            if (1                                                                   \
-                && ARCH_370_IDX == sysblk.arch_mode                                 \
-                && !FACILITY_ENABLED_ARCH( HERC_370_EXTENSION, ARCH_370_IDX )       \
-            )                                                                       \
-            {                                                                       \
-                /* Normal 370 case: HERC_370_EXTENSION not enabled */               \
-                _370_HFPREG_CHECK((_r),(_regs));                                    \
-            }                                                                       \
-            else /* 390 or zArch, -OR- 370 with HERC_370_EXTENSION enabled */       \
-            {                                                                       \
-                if ((_r) & 9)                                                       \
-                {                                                                   \
-                    (_regs)->dxc = DXC_AFP_REGISTER;                                \
-                    (_regs)->program_interrupt( (_regs), PGM_DATA_EXCEPTION );      \
-                }                                                                   \
-            }                                                                       \
+            _370_HFPREG_CHECK((_r),(_regs));                                        \
+        }                                                                           \
+        else if ((!((_regs)->CR(0) & CR0_AFP)                                       \
+               || (SIE_MODE((_regs)) && !(HOST(_regs)->CR(0) & CR0_AFP)))           \
+            && (((_r) & 9)))                                                        \
+        {                                                                           \
+            (_regs)->dxc = DXC_AFP_REGISTER;                                        \
+            (_regs)->program_interrupt( (_regs), PGM_DATA_EXCEPTION );              \
         }
 
     /* Program check if r1 and r2 are not 0, 2, 4, or 6 */
     #define HFPREG2_CHECK(_r1, _r2, _regs)                                          \
                                                                                     \
-        if (0                                                                       \
-            || !((_regs)->CR(0) & CR0_AFP)                                          \
-            || (SIE_MODE((_regs)) && !(HOST(_regs)->CR(0) & CR0_AFP))               \
-        )                                                                           \
+        if (ARCH_370_IDX == sysblk.arch_mode                                        \
+            && !FACILITY_ENABLED_ARCH( HERC_370_EXTENSION, ARCH_370_IDX ))          \
         {                                                                           \
-            if (1                                                                   \
-                && ARCH_370_IDX == sysblk.arch_mode                                 \
-                && !FACILITY_ENABLED_ARCH( HERC_370_EXTENSION, ARCH_370_IDX )       \
-            )                                                                       \
-            {                                                                       \
-                /* Normal 370 case: HERC_370_EXTENSION not enabled */               \
-                _370_HFPREG2_CHECK((_r1),(_r2),(_regs));                            \
-            }                                                                       \
-            else /* 390 or zArch, -OR- 370 with HERC_370_EXTENSION enabled */       \
-            {                                                                       \
-                if (0                                                               \
-                    || ((_r1) & 9)                                                  \
-                    || ((_r2) & 9)                                                  \
-                )                                                                   \
-                {                                                                   \
-                    (_regs)->dxc = DXC_AFP_REGISTER;                                \
-                    (_regs)->program_interrupt( (_regs), PGM_DATA_EXCEPTION );      \
-                }                                                                   \
-            }                                                                       \
+            _370_HFPREG2_CHECK((_r1),(_r2),(_regs));                                \
+        }                                                                           \
+        else if ((!((_regs)->CR(0) & CR0_AFP)                                       \
+               || (SIE_MODE((_regs)) && !(HOST(_regs)->CR(0) & CR0_AFP)))           \
+            && (((_r1) & 9) || ((_r2) & 9)))                                        \
+        {                                                                           \
+            (_regs)->dxc = DXC_AFP_REGISTER;                                        \
+            (_regs)->program_interrupt( (_regs), PGM_DATA_EXCEPTION );              \
         }
 
     /* Program check if r1 is not 0 or 4 */
@@ -2694,7 +2671,6 @@ void z900_process_trace( REGS* regs, BYTE* dest );
 int cpu_init (int cpu, REGS *regs, REGS *hostregs);
 void ARCH_DEP( perform_io_interrupt ) (REGS *regs);
 void ARCH_DEP( checkstop_all_cpus )( REGS* regs );
-U64 make_psw64( REGS* regs, int arch /*370/390/900*/, bool bc );
 
 #if defined( FEATURE_PER3 )
 CPU_DLL_IMPORT void ARCH_DEP( Set_BEAR_Reg )( U64* bear, REGS* regs, BYTE* ip );
@@ -2708,6 +2684,7 @@ CPU_DLL_IMPORT void ARCH_DEP( trace_program_interrupt   )( REGS* regs, int pcode
 void *cpu_thread (void *cpu);
 CPU_DLL_IMPORT void copy_psw (REGS *regs, BYTE *addr);
 int   display_psw(                 REGS* regs, char* buf, int buflen );
+int   display_psw_state( REGS* regs, PSW* snapshot, char* buf, int buflen );
 char* str_psw(                     REGS* regs, char* buf, int buflen );
 char* str_arch_psw( int arch_mode, REGS* regs, char* buf, int buflen );
 // (helper macros for use with char arrays. DON'T USE IF BUF IS CHAR POINTER!)
@@ -2821,6 +2798,9 @@ U32  get_next_channel_report_word( REGS * );
 
 
 /* Functions in module opcode.c */
+OPCD_DLL_IMPORT bool s370_instruction_available( const BYTE inst[6] );
+bool s370_disabled_opcode( INSTR_FUNC handler );
+
 void init_runtime_opcode_tables();
 void init_regs_runtime_opcode_pointers( REGS* regs );
 

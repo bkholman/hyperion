@@ -878,6 +878,13 @@ static DEF_INST( facility_not_enabled ) {
 /*          (delineates ARCH_DEP from non-arch_dep)                  */
 /*-------------------------------------------------------------------*/
 
+#if defined( _370 )
+bool s370_disabled_opcode( INSTR_FUNC handler )
+{
+    return handler == s370_facility_not_enabled;
+}
+#endif
+
 /*-------------------------------------------------------------------*/
 /*   Facility Bit Modification Check Functions forward references    */
 /*-------------------------------------------------------------------*/
