@@ -773,6 +773,9 @@ static void  disconnect_console_device( DEVBLK* dev )
     dev->connected =  0;
     dev->fd        = -1;
 
+#if defined(__APPLE__)
+    if (dev->tn) fm_q_disconnect(&sysblk.fmhost_queue,dev->tn->fmhost_connection);
+#endif
     disconnect_telnet_client( dev->tn );
 
     dev->tn        = NULL;
@@ -4232,6 +4235,7 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
         {
             delivery_start = dev->tn->fmhost_delivery.start;
             delivery_token = dev->tn->fmhost_connection;
+            fm_q_device(&sysblk.fmhost_queue,delivery_token,delivery_start);
         }
 #endif
         RELEASE_DEVLOCK(dev);

@@ -653,11 +653,17 @@ enum OPERATION_MODE
 /*-------------------------------------------------------------------*/
 /* System configuration block                                        */
 /*-------------------------------------------------------------------*/
+#if defined(__APPLE__)
+#include "fmhost_tso_queue.h"
+#endif
 struct SYSBLK {
 #define HDL_NAME_SYSBLK   "SYSBLK"
 #define HDL_VERS_SYSBLK   "SDL 4.2"     /* Internal Version Number   */
 #define HDL_SIZE_SYSBLK   sizeof(SYSBLK)
         BLOCK_HEADER;                   /* Name of block - SYSBLK    */
+#if defined(__APPLE__)
+        FM_QUEUE fmhost_queue;
+#endif
         char   *hercules_pgmname;       /* Starting program name     */
         char   *hercules_pgmpath;       /* Starting pgm path name    */
         char   *hercules_cmdline;       /* Hercules Command line     */

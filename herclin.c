@@ -106,12 +106,13 @@ static bool fmhost_delivery_request(const char *command)
     const char prefix[] = "FMHOSTDLV1 ";
     if (strncmp(command, prefix, sizeof(prefix) - 1)) return false;
 #if defined(__APPLE__)
-    char action[5], id[37], extra;
+    char action[5], id[37], account[9], extra;
     unsigned address, token;
     FM_DELIVERY copy = {0};
+    FM_Q_WINDOW queue = {0};
     int ok = 0;
-    if (sscanf(command + sizeof(prefix) - 1, "%4s %36[0-9A-F-] %4x %10u %c",
-               action, id, &address, &token, &extra) != 4 || strlen(id) != 36 ||
+    if (sscanf(command + sizeof(prefix) - 1, "%4s %36[0-9A-F-] %4x %10u %8[A-Z0-9@#$] %c",
+               action, id, &address, &token, account, &extra) != 5 || strlen(id) != 36 ||
         address < 0xC0 || address > 0xC6 || !token ||
         (strcmp(action, "ARM") && strcmp(action, "END"))) return true;
     obtain_lock(&sysblk.config);
@@ -120,17 +121,26 @@ static bool fmhost_delivery_request(const char *command)
         OBTAIN_DEVLOCK(dev);
         TELNET *t = dev->tn;
         if (dev->connected && t && !t->fmhost_lan && t->fmhost_connection == token) {
-            if (!strcmp(action, "ARM"))
-                ok = !t->fmhost_waiting_vtam && fm_delivery_arm(&t->fmhost_delivery, id, fm_delivery_now());
-            else ok = fm_delivery_finish(&t->fmhost_delivery, id, fm_delivery_now());
+            if (!strcmp(action, "ARM")) {
+                FM_DELIVERY fresh = t->fmhost_delivery;
+                ok = !t->fmhost_waiting_vtam && fm_delivery_arm(&fresh,id,fm_delivery_now()) &&
+                    fm_q_arm(&sysblk.fmhost_queue,address,token,account,fresh.start);
+                if (ok) t->fmhost_delivery = fresh;
+            } else if ((ok = fm_delivery_finish(&t->fmhost_delivery,id,fm_delivery_now()))) {
+                queue = fm_q_finish(&sysblk.fmhost_queue,token,t->fmhost_delivery.start,t->fmhost_delivery.finished);
+            }
             if (ok) copy = t->fmhost_delivery;
         }
         RELEASE_DEVLOCK(dev);
     }
     release_lock(&sysblk.config);
-    fmhost_inspection_reply("FMHOSTDLV1 %s %s %04X %u %u %u %u %u %u %u %u %u\n",
+    char events[FM_DELIVERY_LIMIT*4+1] = "-";
+    for (unsigned i=0;i<queue.count;i++)
+        snprintf(events+4*i,5,"%04X",(unsigned)queue.events[i]);
+    fmhost_inspection_reply("FMHOSTDLV1 %s %s %04X %u %u %u %u %u %u %u %u %u Q1 %u %u %s\n",
         action, id, address, token, ok, copy.writes, copy.chained, copy.held,
-        copy.sent, copy.failed, copy.skipped, copy.finished);
+        copy.sent, copy.failed, copy.skipped, copy.finished,
+        queue.ended,queue.skipped,events);
 #endif
     return true;
 }

@@ -284,6 +284,12 @@ BYTE   *dest;                           /* Pointer to target byte    */
         regs->psw.cc = (H_ATOMIC_OP( dest, i2, and, And, & ) != 0);
     }
     RELEASE_MAINLOCK( regs );
+#if defined(__APPLE__) && __GEN_ARCH == 370
+    if (unlikely(fm_q_active(&sysblk.fmhost_queue)) && !PROBSTATE(&regs->psw) && !REAL_MODE(&regs->psw))
+        fm_q_instruction(&sysblk.fmhost_queue, regs->mainstor, regs->mainlim, regs->PX,
+                         regs->CR(0), regs->CR(1), effective_addr1, 0x94, i2, 0);
+#endif
+
 
     /* Update interval timer if necessary */
     ITIMER_UPDATE(effective_addr1, 0, regs);
@@ -2823,6 +2829,12 @@ BYTE    cbyte;                          /* Compare byte              */
 
     /* Fetch byte from operand address */
     cbyte = ARCH_DEP(vfetchb) ( effective_addr1, b1, regs );
+#if defined(__APPLE__) && __GEN_ARCH == 370
+    if (unlikely(fm_q_active(&sysblk.fmhost_queue)) && !PROBSTATE(&regs->psw) && !REAL_MODE(&regs->psw))
+        fm_q_instruction(&sysblk.fmhost_queue, regs->mainstor, regs->mainlim, regs->PX,
+                         regs->CR(0), regs->CR(1), effective_addr1, 0x95, i2, cbyte);
+#endif
+
 
     /* Compare with immediate operand and set condition code */
     regs->psw.cc = (cbyte < i2) ? 1 :

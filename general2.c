@@ -114,6 +114,12 @@ BYTE   *dest;                           /* Pointer to target byte    */
         regs->psw.cc = (H_ATOMIC_OP( dest, i2, or, Or, | ) != 0);
     }
     RELEASE_MAINLOCK( regs );
+#if defined(__APPLE__) && __GEN_ARCH == 370
+    if (unlikely(fm_q_active(&sysblk.fmhost_queue)) && !PROBSTATE(&regs->psw) && !REAL_MODE(&regs->psw))
+        fm_q_instruction(&sysblk.fmhost_queue, regs->mainstor, regs->mainlim, regs->PX,
+                         regs->CR(0), regs->CR(1), effective_addr1, 0x96, i2, 0);
+#endif
+
 
     ITIMER_UPDATE(effective_addr1, 0, regs);
 }
@@ -1623,6 +1629,13 @@ int     rc;                             /* Return code               */
     /* Set the main storage reference and change bits */
     ARCH_DEP( or_storage_key )( px, (STORKEY_REF | STORKEY_CHANGE) );
 
+#if defined(__APPLE__) && __GEN_ARCH == 370
+    if (i==93 && fm_q_active(&sysblk.fmhost_queue) && !REAL_MODE(&regs->psw))
+    {
+        FM_Q_MEMORY m={regs->mainstor,regs->mainlim,regs->PX,regs->CR(0),regs->CR(1)};
+        fm_q_sample(&sysblk.fmhost_queue,&m,fm_q_svc(regs->GR_L(0),regs->GR_L(1)),0,0,fm_delivery_now());
+    }
+#endif
     /* Use the I-byte to set the SVC interruption code */
     regs->psw.intcode = i;
 
@@ -1732,6 +1745,17 @@ BYTE    old;                            /* Old value                 */
 }
 
 
+/* The S/370 single-bit opcodes can bypass the generic TM handler. */
+#if defined(__APPLE__) && __GEN_ARCH == 370
+#define FM_Q_TM(mask) do { \
+    if (unlikely(fm_q_active(&sysblk.fmhost_queue)) && !PROBSTATE(&regs->psw) && !REAL_MODE(&regs->psw)) \
+        fm_q_instruction(&sysblk.fmhost_queue, regs->mainstor, regs->mainlim, regs->PX, \
+                         regs->CR(0), regs->CR(1), effective_addr1, 0x91, (mask), 0); \
+} while (0)
+#else
+#define FM_Q_TM(mask) ((void)0)
+#endif
+
 #ifdef OPTION_OPTINST
 /*-------------------------------------------------------------------*/
 /* 91   TM    - Test under Mask (optimized)                     [SI] */
@@ -1750,6 +1774,7 @@ BYTE    old;                            /* Old value                 */
       regs->psw.cc = 3;                                               \
     else                                                              \
       regs->psw.cc = 0;                                               \
+    FM_Q_TM(0x ## i2);                                                \
   }
 
 TMgen( 80 )
@@ -1779,6 +1804,8 @@ BYTE    tbyte;                          /* Work byte                 */
 
     /* Fetch byte from operand address */
     tbyte = ARCH_DEP(vfetchb) ( effective_addr1, b1, regs );
+    FM_Q_TM(i2);
+
 
     /* AND with immediate operand mask */
     tbyte &= i2;
@@ -1789,6 +1816,7 @@ BYTE    tbyte;                          /* Work byte                 */
             ( tbyte == i2) ? 3 :            /* result all ones   */
             1 ;                             /* result mixed      */
 }
+#undef FM_Q_TM
 
 
 #if defined( FEATURE_IMMEDIATE_AND_RELATIVE )
