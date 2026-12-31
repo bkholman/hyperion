@@ -64,6 +64,8 @@
    intermediate, and minor components and NOT the full version string
    (which also contains the git hash and other unwanted information).
 */
+#include "fmhost_product.h"
+
 #define HDL_NAME_HERCULES   "HERCULES"
 #define HDL_VERS_HERCULES   "SDL " QSTR( VERS_MAJ ) "." QSTR( VERS_INT ) QSTR( VERS_MIN )
 #define HDL_SIZE_HERCULES   sizeof( HDL_VERS_HERCULES ) - 1

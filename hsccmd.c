@@ -8030,6 +8030,7 @@ static BYTE is_reserved_symbol( const char* sym )
         || SYMCMP( sym, "SYSPLEX"     ) == 0
         || SYMCMP( sym, "TIME"        ) == 0
         || SYMCMP( sym, "VERSION"     ) == 0
+        || SYMCMP( sym, "LITTLEIRON_VERSION" ) == 0
     );
 }
 

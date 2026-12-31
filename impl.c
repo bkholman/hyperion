@@ -1072,6 +1072,7 @@ int     rc, maxprio, minprio;
     atexit( hdl_atexit );
 
     set_symbol( "VERSION", VERSION);
+    set_symbol( "LITTLEIRON_VERSION", FM_PRODUCT_VERSION );
     set_symbol( "BDATE", __DATE__ );
     set_symbol( "BTIME", __TIME__ );
 

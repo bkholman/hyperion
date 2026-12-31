@@ -1123,6 +1123,7 @@ noinst_HEADERS =          \
   tt32api.h               \
   tt32if.h                \
   tuntap.h                \
+  fmhost_product.h        \
   version.h               \
   vmd250.h                \
   vstore.h                \

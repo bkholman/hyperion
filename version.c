@@ -902,11 +902,17 @@ static void init_hercver_strings( const char* prog )
     int count = 0; const char*** array = &sysblk.vers_info;
     char buf[256]; if (*array) return; // (already built)
 
-    // prog = Utility (HHC02499), NULL = Hercules (HHC01413).
-    if (prog) MSGBUF( buf, MSG( HHC02499, "I",   prog,     VERSION ));
-    else      MSGBUF( buf, MSG( HHC01413, "I", "Hercules", VERSION ));
+    // Utilities retain their upstream version. The emulator reports the product release.
+    if (prog) MSGBUF( buf, MSG( HHC02499, "I", prog, VERSION ));
+    else      MSGBUF( buf, MSG( HHC01413, "I", FM_ENGINE_NAME, FM_PRODUCT_VERSION ));
 
     APPEND_STR( strdup( RTRIM( buf )));
+
+    if (!prog)
+    {
+        MSGBUF( buf, MSG( HHC01414, "I", "Based on SDL Hercules Hyperion " VERSION ));
+        APPEND_STR( strdup( RTRIM( buf )));
+    }
 
     MSGBUF( buf, MSG( HHC01414, "I", HERCULES_COPYRIGHT ));
     APPEND_STR( strdup( RTRIM( buf )));
