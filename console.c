@@ -2938,8 +2938,11 @@ size_t                  logoheight;     /* Logo file number of lines */
     );
 
     /* Obtain the client's IP address */
+    memset( &client, 0, sizeof( client ));
     namelen = sizeof( client );
     rc = getpeername( csock, (struct sockaddr*) &client, &namelen );
+    const bool local_peer = rc == 0 && client.sin_family == AF_INET
+        && ntohl( client.sin_addr.s_addr ) == INADDR_LOOPBACK;
 
     // "%s COMM: received connection from %s"
     clientip = strdup( inet_ntoa( client.sin_addr ));
@@ -3253,7 +3256,15 @@ size_t                  logoheight;     /* Logo file number of lines */
 
     if (tn->fmhost_waiting_vtam)
     {
-        LOGMSG("FMHOST32701 %04X %"PRIu32"\n", dev->devnum, tn->fmhost_connection);
+        /* Emit private endpoint evidence before the existing sign-on frame.
+           A requesting Host matches the exact TCP socket, not the logo. */
+        const char* bindings = getenv("FMHOST_TERMINAL_BINDINGS");
+        const unsigned int peer_port = ntohs( client.sin_port );
+        if (local_peer && peer_port != 0 && bindings && strcmp(bindings, "1") == 0)
+            LOGMSG("FMHOST32703 %04X %"PRIu32" %u\nFMHOST32701 %04X %"PRIu32"\n",
+                   dev->devnum, tn->fmhost_connection, peer_port, dev->devnum, tn->fmhost_connection);
+        else
+            LOGMSG("FMHOST32701 %04X %"PRIu32"\n", dev->devnum, tn->fmhost_connection);
     }
     else if (tn->devclass == 'D')
     {
