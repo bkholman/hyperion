@@ -468,12 +468,8 @@ static void* logger_thread( void* arg )
                 if (nLeft)
                     logger_logfile_write( pLeft, nLeft );
             }
-        }
-        release_lock( &logger_lock );
 
-        /* Publish the new cursor and wrap together before waking readers. */
-        obtain_lock( &logger_lock );
-        {
+            /* Publish the new cursor and wrap together before waking readers. */
             logger_currmsg += bytes_read;
             if (logger_currmsg >= logger_bufsize)
             {
