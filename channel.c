@@ -5650,6 +5650,16 @@ prefetch:
            transfer */
         if (!skip_ccws)
         {
+#if defined(FEATURE_S370_CHANNEL)
+            /* For ordinary 3390 WRITE DATA, the device accepts at most the
+               record data length. This direct, non-overflow case uses one
+               prefetch entry. Save the command domain before the CKD handler
+               can change its Locate Record or overflow state. */
+            const bool direct_write_data = !ccwfmt && prefetch.seq == 1
+                && dev->devtype == 0x3390 && dev->ckdtab && dev->code == 0x05
+                && !dev->ckdlcount && !dev->ckdtrkof
+                && !(prefetch.ccwflags[0] & (CCW_FLAGS_CD | CCW_FLAGS_IDA));
+#endif
             /* Initialize residual byte count */
             residual = count;
             more = bufpos = unitstat = chanstat = 0;
@@ -5725,10 +5735,14 @@ prefetch:
                     /* Adjust counts */
                     if (prefetch.datalen[ps])
                     {
-                        if (residual >= prefetch.datalen[ps])
-                            residual -= prefetch.datalen[ps];
-                        else
-                            residual = 0;
+                        U32 transferred = prefetch.datalen[ps];
+#if defined(FEATURE_S370_CHANNEL)
+                        /* Prefetch can read more than this device accepts. */
+                        if (direct_write_data && unitstat == (CSW_CE | CSW_DE)
+                            && !prefetch.chanstat[ps])
+                            transferred = MIN(transferred, prefetch_remaining);
+#endif
+                        residual -= MIN(residual, transferred);
 
                         if (prefetch_remaining >= prefetch.datalen[ps])
                             prefetch_remaining -= prefetch.datalen[ps];
