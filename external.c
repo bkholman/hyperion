@@ -78,19 +78,22 @@ int     rc;
     regs->psw.intcode = code;
 
 
-    /* Zero extcpuad field unless extcall or ems signal or blockio */
-    if(code != EXT_EXTERNAL_CALL_INTERRUPT
-#if defined(FEATURE_VM_BLOCKIO)
-    && code != EXT_BLOCKIO_INTERRUPT
-#endif /* defined(FEATURE_VM_BLOCKIO) */
-    && code != EXT_EMERGENCY_SIGNAL_INTERRUPT)
-        STORE_HW(psa->extcpad,0);
-
 #if defined(FEATURE_BCMODE)
-    /* For ECMODE, store external interrupt code at PSA+X'86' */
+    /* In BC mode, the code is in the old PSW and unused CPU-address bytes stay intact. */
     if ( ECMODE(&regs->psw) )
 #endif /*defined(FEATURE_BCMODE)*/
+    {
+        /* Zero extcpuad field unless extcall or ems signal or blockio */
+        if(code != EXT_EXTERNAL_CALL_INTERRUPT
+#if defined(FEATURE_VM_BLOCKIO)
+        && code != EXT_BLOCKIO_INTERRUPT
+#endif /* defined(FEATURE_VM_BLOCKIO) */
+        && code != EXT_EMERGENCY_SIGNAL_INTERRUPT)
+            STORE_HW(psa->extcpad,0);
+
+        /* Store external interrupt code at PSA+X'86' */
         STORE_HW(psa->extint,code);
+    }
 
     if ( !SIE_MODE(regs)
 #if defined(_FEATURE_EXPEDITED_SIE_SUBSET)
@@ -187,6 +190,30 @@ U16     servcode;      /* Service Signal or Block I/O Interrupt code */
         /* Generate interrupt key interrupt */
         ARCH_DEP(external_interrupt) (EXT_INTERRUPT_KEY_INTERRUPT, regs);
     }
+
+    /* Check the pending System/370 interval timer before lower-priority sources. */
+#if defined(FEATURE_INTERVAL_TIMER)
+    if (OPEN_IC_ITIMER(regs)
+#if defined(_FEATURE_SIE)
+        && !(SIE_STATE_BIT_ON(regs, M, ITMOF))
+#endif
+        )
+    {
+        if (1
+            && CPU_STEPPING_OR_TRACING_ALL
+            && !TXF_INSTR_TRACING()
+        )
+        {
+            if (regs->insttrace && sysblk.traceFILE)
+                tf_0840( regs, EXT_INTERVAL_TIMER_INTERRUPT );
+            else
+                // "Processor %s%02X: External interrupt: interval timer"
+                WRMSG( HHC00843, "I", PTYPSTR( regs->cpuad ), regs->cpuad );
+        }
+        OFF_IC_ITIMER(regs);
+        ARCH_DEP(external_interrupt) (EXT_INTERVAL_TIMER_INTERRUPT, regs);
+    }
+#endif /*FEATURE_INTERVAL_TIMER*/
 
     /* External interrupt if malfunction alert is pending */
     if (OPEN_IC_MALFALT(regs))
@@ -323,29 +350,7 @@ U16     servcode;      /* Service Signal or Block I/O Interrupt code */
         ARCH_DEP( external_interrupt )( EXT_CPU_TIMER_INTERRUPT, regs );
     }
 
-    /* External interrupt if interval timer interrupt is pending */
 #if defined(FEATURE_INTERVAL_TIMER)
-    if (OPEN_IC_ITIMER(regs)
-#if defined(_FEATURE_SIE)
-        && !(SIE_STATE_BIT_ON(regs, M, ITMOF))
-#endif
-        )
-    {
-        if (1
-            && CPU_STEPPING_OR_TRACING_ALL
-            && !TXF_INSTR_TRACING()
-        )
-        {
-            if (regs->insttrace && sysblk.traceFILE)
-                tf_0840( regs, EXT_INTERVAL_TIMER_INTERRUPT );
-            else
-                // "Processor %s%02X: External interrupt: interval timer"
-                WRMSG( HHC00843, "I", PTYPSTR( regs->cpuad ), regs->cpuad );
-        }
-        OFF_IC_ITIMER(regs);
-        ARCH_DEP(external_interrupt) (EXT_INTERVAL_TIMER_INTERRUPT, regs);
-    }
-
 #if defined(FEATURE_ECPSVM)
     if ( OPEN_IC_ECPSVTIMER(regs) )
     {
