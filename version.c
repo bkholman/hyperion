@@ -910,7 +910,7 @@ static void init_hercver_strings( const char* prog )
 
     if (!prog)
     {
-        MSGBUF( buf, MSG( HHC01414, "I", "Based on SDL Hercules Hyperion " VERSION ));
+        MSGBUF( buf, MSG( HHC01416, "I", VERSION ));
         APPEND_STR( strdup( RTRIM( buf )));
     }
 
