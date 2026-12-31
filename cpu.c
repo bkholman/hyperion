@@ -102,7 +102,7 @@ void ARCH_DEP( checkstop_all_cpus )( REGS* regs )
 /*-------------------------------------------------------------------*/
 /* Store current PSW at a specified absolute address in main storage */
 /*-------------------------------------------------------------------*/
-void ARCH_DEP( store_psw )( REGS* regs, BYTE* addr )
+static void ARCH_DEP( store_psw_with_ilc )( REGS* regs, BYTE* addr, BYTE ilc )
 {
     /* Ensure psw.IA is set */
     if (!regs->psw.zeroilc)
@@ -114,24 +114,29 @@ void ARCH_DEP( store_psw )( REGS* regs, BYTE* addr )
         // 390 or 370 EC-mode
 
 #if !defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
-        STORE_DW( addr, make_psw64( regs, 390, false ));
+        STORE_DW( addr, do_make_psw64( &regs->psw, ilc, 390, false ));
 #endif
 
 #if defined( FEATURE_BCMODE )
 
     else    // 370 BC-mode
 
-        STORE_DW( addr, make_psw64( regs, 370, true ));
+        STORE_DW( addr, do_make_psw64( &regs->psw, ilc, 370, true ));
 
 #elif defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
 
     // 64-bit z/Architecture mode
 
-    STORE_DW( addr + 0, make_psw64( regs, 900, false ));
+    STORE_DW( addr + 0, do_make_psw64( &regs->psw, ilc, 900, false ));
     STORE_DW( addr + 8, regs->psw.IA_G );
 
 #endif
-} /* end function ARCH_DEP(store_psw) */
+}
+
+void ARCH_DEP( store_psw )( REGS* regs, BYTE* addr )
+{
+    ARCH_DEP( store_psw_with_ilc )( regs, addr, REAL_ILC( regs ));
+}
 
 /*-------------------------------------------------------------------*/
 /* Load current PSW from a specified address in main storage         */
@@ -1258,7 +1263,13 @@ bool    intercept;                      /* False for virtual pgmint  */
 #endif /* !defined( FEATURE_001_ZARCH_INSTALLED_FACILITY ) */
                                                                                  )
         {
-            STORE_FW( psa->DXC, regs->dxc );
+#if __GEN_ARCH == 370
+            /* In S/370 the EC PSA word at X'90' is the TEA. The
+               backported floating-point exceptions use it for DXCs. */
+            if (regs->dxc != DXC_DECIMAL
+                && FACILITY_ENABLED( HERC_370_EXTENSION, regs ))
+#endif
+                STORE_FW( psa->DXC, regs->dxc );
 
 #if defined( FEATURE_BASIC_FP_EXTENSIONS )
             /* Load data exception code into FPC register byte 2 */
@@ -1270,36 +1281,6 @@ bool    intercept;                      /* False for virtual pgmint  */
 #endif
         }
 
-        /* Store the monitor class and event code */
-        if (code == PGM_MONITOR_EVENT)
-        {
-            STORE_HW( psa->monclass, regs->monclass );
-
-            /* Store the monitor code word at PSA+156 */
-            /* or doubleword at PSA+176               */
-            /* ISW20090110-1 ZSIEMCFIX                */
-            /* In the event of a z/Arch guest being   */
-            /* intercepted during a succesful Monitor */
-            /* call, the monitor code is not stored   */
-            /* at psa->moncode (which is beyond sie2bk->ip */
-            /* but rather at the same location as an  */
-            /* I/O interrupt would store the SSID     */
-            /*    zmoncode points to this location    */
-            /*  **** FIXME **** FIXME  *** FIXME ***  */
-            /* ---- The determination of the location */
-            /*      of the z/Sie Intercept moncode    */
-            /*      should be made more flexible      */
-            /*      and should be put somewhere in    */
-            /*      esa390.h                          */
-            /*  **** FIXME **** FIXME  *** FIXME ***  */
-
-#if defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
-            STORE_DW( zmoncode, regs->MONCODE );
-#else
-            STORE_W( psa->moncode, regs->MONCODE );
-#endif
-        }
-
 #if defined( FEATURE_PER3 )
         /* Store the breaking event address register in the PSA */
         STORE_W( psa->bea, regs->bear );
@@ -1307,6 +1288,36 @@ bool    intercept;                      /* False for virtual pgmint  */
 #endif
 
     } /* end if(ECMODE) */
+
+    /* Store the monitor class and event code */
+    if (code == PGM_MONITOR_EVENT)
+    {
+        STORE_HW( psa->monclass, regs->monclass );
+
+        /* Store the monitor code word at PSA+156 */
+        /* or doubleword at PSA+176               */
+        /* ISW20090110-1 ZSIEMCFIX                */
+        /* In the event of a z/Arch guest being   */
+        /* intercepted during a succesful Monitor */
+        /* call, the monitor code is not stored   */
+        /* at psa->moncode (which is beyond sie2bk->ip */
+        /* but rather at the same location as an  */
+        /* I/O interrupt would store the SSID     */
+        /*    zmoncode points to this location    */
+        /*  **** FIXME **** FIXME  *** FIXME ***  */
+        /* ---- The determination of the location */
+        /*      of the z/Sie Intercept moncode    */
+        /*      should be made more flexible      */
+        /*      and should be put somewhere in    */
+        /*      esa390.h                          */
+        /*  **** FIXME **** FIXME  *** FIXME ***  */
+
+#if defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
+        STORE_DW( zmoncode, regs->MONCODE );
+#else
+        STORE_W( psa->moncode, regs->MONCODE );
+#endif
+    }
 
 #if defined( _FEATURE_PROTECTION_INTERCEPTION_CONTROL )
     realregs->hostint = 0;
@@ -1321,8 +1332,8 @@ bool    intercept;                      /* False for virtual pgmint  */
         int pgmintloop = 0;
         int detect_pgmintloop = FACILITY_ENABLED( HERC_DETECT_PGMINTLOOP, realregs );
 
-        /* Store current PSW at PSA+X'28' or PSA+X'150' for ESAME */
-        ARCH_DEP( store_psw )( realregs, psa->pgmold );
+        /* Use the interruption's ILC captured before EXECUTE state was cleared. */
+        ARCH_DEP( store_psw_with_ilc )( realregs, psa->pgmold, ilc );
 
         /* Save program old psw */
         if (detect_pgmintloop)
@@ -2691,7 +2702,7 @@ static void CPU_Wait( REGS* regs )
 /*-------------------------------------------------------------------*/
 /* Copy program status word                                          */
 /*-------------------------------------------------------------------*/
-DLL_EXPORT void copy_psw (REGS *regs, BYTE *addr)
+static int copy_psw_state( REGS* regs, BYTE* addr, PSW* snapshot )
 {
 REGS cregs;
 int  arch_mode;
@@ -2728,37 +2739,21 @@ int  arch_mode;
 #endif
         default: CRASH();
     }
-} /* end function copy_psw */
+    if (snapshot)
+        *snapshot = cregs.psw;
+    return arch_mode;
+}
 
-/*-------------------------------------------------------------------*/
-/* Display program status word taking loadstate into consideration.  */
-/*-------------------------------------------------------------------*/
-int display_psw( REGS* regs, char* buf, int buflen )
+DLL_EXPORT void copy_psw( REGS* regs, BYTE* addr )
 {
-    /* Use the architecture mode from SYSBLK if load indicator
-       shows IPL in process, otherwise use archmode from REGS */
-    int arch_mode = (regs->loadstate) ? sysblk.arch_mode
-                                      :  regs->arch_mode;
-    return strlen( str_arch_psw( arch_mode, regs, buf, buflen ));
+    copy_psw_state( regs, addr, NULL );
 }
 
 /*-------------------------------------------------------------------*/
-/* Print program status word into buffer for default REGS arch_mode  */
+/* Format the serialized PSW captured from a CPU snapshot.            */
 /*-------------------------------------------------------------------*/
-char* str_psw( REGS* regs, char* buf, int buflen )
+static char* format_psw_bytes( int arch_mode, const BYTE* qword, char* buf, int buflen )
 {
-    return str_arch_psw( regs->arch_mode, regs, buf, buflen );
-}
-
-/*-------------------------------------------------------------------*/
-/* Print program status word into buffer for specified arch_mode     */
-/*-------------------------------------------------------------------*/
-char* str_arch_psw( int arch_mode, REGS* regs, char* buf, int buflen )
-{
-    QWORD   qword   = {0};                /* quadword work area      */
-
-    copy_psw( regs, qword );
-
     if (arch_mode != ARCH_900_IDX)
     {
         snprintf( buf, buflen,
@@ -2778,6 +2773,32 @@ char* str_arch_psw( int arch_mode, REGS* regs, char* buf, int buflen )
     }
 
     return buf;
+}
+
+/* Use one snapshot for both the serialized PSW and any decoded fields. */
+int display_psw_state( REGS* regs, PSW* snapshot, char* buf, int buflen )
+{
+    QWORD qword = {0};
+    int arch_mode = copy_psw_state( regs, qword, snapshot );
+    return strlen( format_psw_bytes( arch_mode, qword, buf, buflen ));
+}
+
+int display_psw( REGS* regs, char* buf, int buflen )
+{
+    return display_psw_state( regs, NULL, buf, buflen );
+}
+
+/* Preserve the explicitly requested display width for these callers. */
+char* str_arch_psw( int arch_mode, REGS* regs, char* buf, int buflen )
+{
+    QWORD qword = {0};
+    copy_psw( regs, qword );
+    return format_psw_bytes( arch_mode, qword, buf, buflen );
+}
+
+char* str_psw( REGS* regs, char* buf, int buflen )
+{
+    return str_arch_psw( regs->arch_mode, regs, buf, buflen );
 }
 
 /*-------------------------------------------------------------------*/
@@ -2863,14 +2884,6 @@ void do_automatic_tracing()
         // "Automatic tracing stopped at instrcount %"PRIu64" (AMT+%"PRIu64")"
         WRMSG( HHC02371, "I", inst_count, too_much );
     }
-}
-
-/*-------------------------------------------------------------------*/
-/*                        make_psw64                                 */
-/*-------------------------------------------------------------------*/
-U64 make_psw64( REGS* regs, int arch /*370/390/900*/, bool bc )
-{
-    return do_make_psw64( &regs->psw, REAL_ILC( regs ), arch, bc );
 }
 
 #endif /*!defined(_GEN_ARCH)*/

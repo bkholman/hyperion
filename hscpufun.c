@@ -27,11 +27,14 @@ static inline void missing_devnum()
 /*-------------------------------------------------------------------*/
 int cpu_cmd( int argc, char* argv[], char* cmdline )
 {
-    BYTE  c;
-    int   rc       =  0;
-    int   cpu      = -1;
-    int   currcpu  = sysblk.pcpu;
-    char  cmd[256] = {0};
+    const int currcpu = sysblk.pcpu;
+    const U16 curr_dummy_cpu = sysblk.dummyregs.cpuad;
+    unsigned long cpu;
+    const char* address;
+    char* end;
+    char* command = NULL;
+    char* nested = NULL;
+    int rc = 0;
 
     if (argc < 2)
     {
@@ -49,45 +52,59 @@ int cpu_cmd( int argc, char* argv[], char* cmdline )
         return 0;
     }
 
-    if (0
-        || sscanf(argv[1], "%x%c", &cpu, &c) != 1
-        || cpu < 0
-        || cpu >= sysblk.maxcpu
-    )
+    address = argv[1];
+    while (isspace( (unsigned char)*address ))
+        ++address;
+    errno = 0;
+    cpu = strtoul( address, &end, 16 );
+    if (!isxdigit( (unsigned char)*address ) || errno || *end || cpu >= (unsigned long)sysblk.maxcpu)
     {
         // "Invalid argument %s%s"
         WRMSG( HHC02205, "E", argv[1], ": target processor is invalid" );
         return -1;
     }
 
+    if (argc > 2)
+    {
+        char* prefix[2];
+        const char* command_end;
+        int count;
+
+        command = cmdline ? strdup( cmdline ) : NULL;
+        if (!command)
+        {
+            WRMSG( HHC02544, "E", "CPU command", "strdup", strerror( ENOMEM ));
+            return -1;
+        }
+
+        /* Apply the panel's own quoting rules to the command and target.
+           The nested command is left intact for the next parser call. */
+        command_end = command + strlen( command );
+        parse_args( command, 2, prefix, &count );
+        if (count != 2)
+        {
+            free( command );
+            return -1;
+        }
+        nested = prefix[1] + strlen( prefix[1] );
+        if (nested == command_end)
+        {
+            free( command );
+            return -1;
+        }
+        ++nested;
+        while (isspace( (unsigned char)*nested ))
+            ++nested;
+    }
+
     sysblk.dummyregs.cpuad = cpu;
     sysblk.pcpu = cpu;
-
-    STRLCPY( cmd, cmdline );
-
-    if ( argc > 2 )
+    if (nested)
     {
-         u_int i = 0;
-         u_int j = 0;
-         u_int n = (u_int)strlen(cmd);
-
-         /* Skip leading blanks, if any */
-         for ( ; i < n && cmd[i] == ' '; i++ );
-
-         /* Skip two words */
-         for ( ; j < 2; j++ )
-         {
-           for ( ; i < n && cmd[i] != ' '; i++ );
-           for ( ; i < n && cmd[i] == ' '; i++ );
-         }
-
-         /* Issue command to temporary target cpu */
-         if (i < n)
-         {
-             rc = HercCmdLine(cmd+i);
-             sysblk.pcpu = currcpu;
-             sysblk.dummyregs.cpuad = currcpu;
-         }
+        rc = HercCmdLine( nested );
+        sysblk.pcpu = currcpu;
+        sysblk.dummyregs.cpuad = curr_dummy_cpu;
+        free( command );
     }
 
     return rc;
