@@ -2248,6 +2248,16 @@ void ARCH_DEP( process_trace )( REGS* regs, BYTE* dest )
             hostregs->waittime += host_tod() - hostregs->waittod;
             hostregs->waittod = 0;
         }
+#if __GEN_ARCH == 370
+        /* A panel edit can install a wait PSW while the fetch is parked. */
+        if (regs->host && WAITSTATE( &regs->psw ))
+        {
+            SET_IC_MASK( regs );
+            ON_IC_INTERRUPT( regs );
+            RELEASE_INTLOCK( hostregs );
+            RETURN_INTCHECK( regs );
+        }
+#endif
         RELEASE_INTLOCK( hostregs );
     }
 } /* process_trace */
