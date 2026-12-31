@@ -2106,6 +2106,58 @@ int             ckdlen;                 /* Count+key+data length     */
 } /* end function ckd_erase */
 
 
+static bool ckd_track_record(const DEVBLK *dev, int offset, CKD_RECHDR *record,
+                             int *next)
+{
+    if (!dev->buf || offset < CKD_TRKHDR_SIZE ||
+        offset > dev->bufoffhi - CKD_RECHDR_SIZE)
+        return false;
+
+    memcpy(record, dev->buf + offset, CKD_RECHDR_SIZE);
+    *next = offset + CKD_RECHDR_SIZE;
+    if (memcmp(record, &CKD_ENDTRK, CKD_ENDTRK_SIZE) != 0)
+        *next += record->klen + fetch_hw(record->dlen);
+    return *next <= dev->bufoffhi;
+}
+
+static int ckd_round_up(int length, int unit)
+{
+    return (length + unit - 1) / unit;
+}
+
+/* IBM 3390 GX26-4577 space calculation in track cells. */
+static int ckd_3390_record_span(const CKDDEV *type, int keylen, int datalen)
+{
+    int data_ecc = type->f4 * ckd_round_up(datalen + type->f6, 2 * type->f5);
+    int key_ecc = type->f4 * ckd_round_up(keylen + type->f6, 2 * type->f5);
+
+    return type->f2 + ckd_round_up(datalen + type->f6 + data_ecc, type->f1) +
+           (keylen ? type->f3 + ckd_round_up(keylen + type->f6 + key_ecc, type->f1) : 0);
+}
+
+static bool ckd_3390_format_fits(const DEVBLK *dev, int writeoff, int keylen, int datalen)
+{
+    /* Physical device limit includes R0.  The DASD table's usable
+       length excludes R0 and is also used by the image utilities. */
+    const int track_cells = 1749;
+    int used = ckd_3390_record_span(dev->ckdtab, keylen, datalen);
+    int offset = CKD_TRKHDR_SIZE;
+
+    while (offset < writeoff)
+    {
+        CKD_RECHDR record;
+        int next;
+
+        if (!ckd_track_record(dev, offset, &record, &next) ||
+            memcmp(&record, &CKD_ENDTRK, CKD_ENDTRK_SIZE) == 0)
+            return false;
+        used += ckd_3390_record_span(dev->ckdtab, record.klen, fetch_hw(record.dlen));
+        offset = next;
+    }
+
+    return offset == writeoff && used <= track_cells;
+}
+
 /*-------------------------------------------------------------------*/
 /* Write count key and data fields                                   */
 /*-------------------------------------------------------------------*/
@@ -2118,12 +2170,13 @@ BYTE            recnum;                 /* Record number             */
 BYTE            keylen;                 /* Key length                */
 U16             datalen;                /* Data length               */
 U32             ckdlen;                 /* Count+key+data length     */
+int             writeoff = dev->bufoff;
 
     /* If oriented to count or key field, skip key and data */
     if (dev->ckdorient == CKDORIENT_COUNT)
-        dev->bufoff += dev->ckdcurkl + dev->ckdcurdl;
+        writeoff += dev->ckdcurkl + dev->ckdcurdl;
     else if (dev->ckdorient == CKDORIENT_KEY)
-        dev->bufoff += dev->ckdcurdl;
+        writeoff += dev->ckdcurdl;
 
     /* Copy the count field from the buffer */
     memset( &rechdr, 0,          CKD_RECHDR_SIZE );
@@ -2138,7 +2191,9 @@ U32             ckdlen;                 /* Count+key+data length     */
     /* Calculate total count key and data size */
     ckdlen = CKD_RECHDR_SIZE + keylen + datalen;
 
-    if ((int)(dev->bufoff + ckdlen + CKD_ENDTRK_SIZE) >= dev->bufoffhi)
+    if (writeoff < CKD_TRKHDR_SIZE ||
+        writeoff >= dev->bufoffhi - (int)(ckdlen + CKD_ENDTRK_SIZE) ||
+        (dev->devtype == 0x3390 && !ckd_3390_format_fits(dev, writeoff, keylen, datalen)))
     {
         /* Unit check with invalid track format */
         ckd_build_sense( dev, 0, SENSE1_ITF, 0, 0, 0 );
@@ -2169,9 +2224,9 @@ U32             ckdlen;                 /* Count+key+data length     */
     }
 
     /* Write count key and data */
-    rc = (dev->hnd->write) (dev, dev->bufcur, dev->bufoff, buf, ckdlen, unitstat);
+    rc = (dev->hnd->write) (dev, dev->bufcur, writeoff, buf, ckdlen, unitstat);
     if (rc < 0) return -1;
-    dev->bufoff += ckdlen;
+    dev->bufoff = writeoff + ckdlen;
 
     /* Clear track overflow flag if we set it above */
     if (trk_ovfl)
