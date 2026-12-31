@@ -2663,7 +2663,20 @@ IPRINT_ROUT2( c6_x, [1] & 0x0F )
 IPRINT_ROUT2( c8_x, [1] & 0x0F )
 IPRINT_ROUT2( cc_x, [1] & 0x0F )
 IPRINT_ROUT2( e3xx, [5] )
-IPRINT_ROUT2( e5xx, [1] )
+
+int iprint_ASMFMT_e5xx( int arch_mode, BYTE inst[], char unused[], char* prtbuf )
+{
+    if (arch_mode == ARCH_370_IDX)
+    {
+        if (inst[1] == 0x02)
+            return iprint_ASMFMT_SSE( NULL, inst, "FIX PAGE\0fix_page", prtbuf );
+        if (inst[1] == 0x0a)
+            return iprint_ASMFMT_SSE( NULL, inst,
+                "TRACE INITIAL SRB DISPATCH\0trace_initial_srb_dispatch", prtbuf );
+    }
+    ROUTE_IPRINT( arch_mode, e5xx, [1] );
+}
+
 IPRINT_ROUT2( e7xx, [5] )
 //IPRINT_ROUT2( e6xx, [1] )       // (see 'iprint_ASMFMT_e6xx' function)
 IPRINT_ROUT2( ebxx, [5] )
