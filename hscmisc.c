@@ -419,7 +419,7 @@ char    buf[512];                       /* MSGBUF work buffer        */
         opcode = regs->mainstor[aaddr];
         ilc = ILC(opcode);
 
-        if (aaddr + ilc > regs->mainlim)
+        if ((unsigned)(ilc - 1) > regs->mainlim - aaddr)
         {
             MSGBUF( buf, "R:"F_RADR"  Addressing exception", aaddr );
             WRMSG( HHC02289, "I", buf );
