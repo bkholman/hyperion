@@ -89,44 +89,45 @@ int bytes_returned;
 
     obtain_lock( &logger_lock );
 
-    while (*msgidx == logger_currmsg && block)
+    /* An empty, never-wrapped log has no history. Keep a fresh reader's
+       initial index while waiting, including if the first write fills the buffer. */
+    while (*msgidx == logger_currmsg ||
+           (*msgidx < 0 && !logger_wrapped && logger_currmsg == 0))
     {
-        if (logger_active)
+        if (block && logger_active)
         {
             wait_condition( &logger_cond, &logger_lock );
+            continue;
         }
-        else
+
+        if (block)
         {
             *msgidx = logger_currmsg;
             *msg = logger_buffer + logger_currmsg;
-            release_lock( &logger_lock );
-            return 0;
         }
+
+        release_lock( &logger_lock );
+        return 0;
     }
 
-    if (*msgidx != logger_currmsg)
+    if (*msgidx < 0)
+        *msgidx = logger_wrapped ? logger_currmsg : 0;
+
+    if (*msgidx < 0 || *msgidx >= logger_bufsize)
+        *msgidx = 0;
+
+    *msg = logger_buffer + *msgidx;
+
+    if (*msgidx >= logger_currmsg)
     {
-        if (*msgidx < 0)
-            *msgidx = logger_wrapped ? logger_currmsg : 0;
-
-        if (*msgidx < 0 || *msgidx >= logger_bufsize)
-            *msgidx = 0;
-
-        *msg = logger_buffer + *msgidx;
-
-        if (*msgidx >= logger_currmsg)
-        {
-            bytes_returned = logger_bufsize - *msgidx;
-            *msgidx = 0;
-        }
-        else
-        {
-            bytes_returned = logger_currmsg - *msgidx;
-            *msgidx = logger_currmsg;
-        }
+        bytes_returned = logger_bufsize - *msgidx;
+        *msgidx = 0;
     }
     else
-        bytes_returned = 0;
+    {
+        bytes_returned = logger_currmsg - *msgidx;
+        *msgidx = logger_currmsg;
+    }
 
     release_lock( &logger_lock );
 
@@ -470,18 +471,15 @@ static void* logger_thread( void* arg )
         }
         release_lock( &logger_lock );
 
-        /* Increment buffer index to next available position */
-        logger_currmsg += bytes_read;
-
-        if (logger_currmsg >= logger_bufsize)
-        {
-            logger_currmsg = 0;
-            logger_wrapped = 1;
-        }
-
-        /* Notify all interested parties new log data is available */
+        /* Publish the new cursor and wrap together before waking readers. */
         obtain_lock( &logger_lock );
         {
+            logger_currmsg += bytes_read;
+            if (logger_currmsg >= logger_bufsize)
+            {
+                logger_currmsg = 0;
+                logger_wrapped = 1;
+            }
             broadcast_condition( &logger_cond );
         }
         release_lock( &logger_lock );
