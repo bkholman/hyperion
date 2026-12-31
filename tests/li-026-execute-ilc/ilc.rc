@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: QPL-1.0
+# Copyright 2026 Dezota LLC
+#
+# Execute a two-byte ADR with an odd floating-point register via a four-byte EX.
+# Display the BC-mode program old PSW after the specification exception.
+# Repeat in EC mode to check the old PSW and the separate program code.
+
+r 0=0000000000000200
+r 68=0002000000000000
+r 200=44000300
+r 300=2A10
+restart
+pause 1
+r 28.8
+
+sysclear
+r 0=0008000000000200
+r 68=000A000000000000
+r 200=44000300
+r 300=2A10
+restart
+pause 1
+r 28.8
+r 8C.4
+quit
