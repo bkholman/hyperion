@@ -4235,7 +4235,7 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
         {
             delivery_start = dev->tn->fmhost_delivery.start;
             delivery_token = dev->tn->fmhost_connection;
-            fm_q_device(&sysblk.fmhost_queue,delivery_token,delivery_start);
+            fm_q_device(&sysblk.fmhost_queue,delivery_token,delivery_start,fm_delivery_now());
         }
 #endif
         RELEASE_DEVLOCK(dev);
@@ -4320,25 +4320,30 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
 
         /* Send the data to the client */
         bool delivery_ok = sendto_client( dev->tn, buf, len );
+        if (!delivery_ok)
+        {
+            dev->sense[0] = SENSE_DC;
+            *unitstat = CSW_CE | CSW_DE | CSW_UC;
+        }
+        else
+            *unitstat = CSW_CE | CSW_DE;
 #if defined(__APPLE__)
+        /* Keep the send outcome and the assigned device status together.
+           A disconnect or a different observation epoch cancels both. */
         if (delivery_start)
         {
             OBTAIN_DEVLOCK(dev);
-            if (dev->tn && dev->tn->fmhost_connection == delivery_token)
+            if (dev->connected && dev->tn && !dev->tn->fmhost_lan &&
+                dev->tn->fmhost_connection == delivery_token)
+            {
                 fm_delivery_sent(&dev->tn->fmhost_delivery, delivery_start, delivery_ok);
+                fm_q_complete(&sysblk.fmhost_queue,delivery_token,delivery_start,
+                              delivery_ok,sysblk.mainstor,
+                              sysblk.mainsize ? sysblk.mainsize-1 : 0,fm_delivery_now());
+            }
             RELEASE_DEVLOCK(dev);
         }
 #endif
-        if (!delivery_ok)
-        {
-            /* Return with Unit Check status if the send failed */
-            dev->sense[0] = SENSE_DC;
-            *unitstat = CSW_CE | CSW_DE | CSW_UC;
-            break;
-        }
-
-        /* Return normal status */
-        *unitstat = CSW_CE | CSW_DE;
         break;
 
     case L3270_RB:

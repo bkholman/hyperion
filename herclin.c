@@ -126,8 +126,15 @@ static bool fmhost_delivery_request(const char *command)
                 ok = !t->fmhost_waiting_vtam && fm_delivery_arm(&fresh,id,fm_delivery_now()) &&
                     fm_q_arm(&sysblk.fmhost_queue,address,token,account,fresh.start);
                 if (ok) t->fmhost_delivery = fresh;
-            } else if ((ok = fm_delivery_finish(&t->fmhost_delivery,id,fm_delivery_now()))) {
-                queue = fm_q_finish(&sysblk.fmhost_queue,token,t->fmhost_delivery.start,t->fmhost_delivery.finished);
+            } else if (!t->fmhost_waiting_vtam &&
+                       fm_q_authorized(&sysblk.fmhost_queue,token,t->fmhost_delivery.start,account)) {
+                uint64_t now = fm_delivery_now();
+                if ((ok = fm_delivery_finish(&t->fmhost_delivery,id,now))) {
+                    queue = fm_q_finish(&sysblk.fmhost_queue,token,t->fmhost_delivery.start,
+                                        t->fmhost_delivery.finished,sysblk.mainstor,
+                                        sysblk.mainsize ? sysblk.mainsize-1 : 0,now);
+                    if (!queue.start) ok = 0;
+                }
             }
             if (ok) copy = t->fmhost_delivery;
         }
@@ -137,7 +144,7 @@ static bool fmhost_delivery_request(const char *command)
     char events[FM_DELIVERY_LIMIT*4+1] = "-";
     for (unsigned i=0;i<queue.count;i++)
         snprintf(events+4*i,5,"%04X",(unsigned)queue.events[i]);
-    fmhost_inspection_reply("FMHOSTDLV1 %s %s %04X %u %u %u %u %u %u %u %u %u Q1 %u %u %s\n",
+    fmhost_inspection_reply("FMHOSTDLV1 %s %s %04X %u %u %u %u %u %u %u %u %u Q2 %u %u %s\n",
         action, id, address, token, ok, copy.writes, copy.chained, copy.held,
         copy.sent, copy.failed, copy.skipped, copy.finished,
         queue.ended,queue.skipped,events);

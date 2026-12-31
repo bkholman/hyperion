@@ -16,6 +16,8 @@ typedef struct {
 
 typedef struct {
     uint32_t ascb, tsb, ext, work, tom, logon;
+    /* Fixed terminal fields include the link slot, not its optional target. */
+    uint32_t locations[14], tom_location, work_invalid;
 } FM_Q_BINDING;
 
 typedef struct {
@@ -23,6 +25,10 @@ typedef struct {
     uint32_t token, skipped;
     uint8_t account[8], unit[8];
     FM_Q_BINDING binding;
+    uintptr_t storage;
+    uint64_t last;
+    uint32_t prefix, cr0, cr1;
+    unsigned flags, bound_write, in_flight, checkpoint;
     unsigned count, ended, stage;
     uint16_t events[FM_DELIVERY_LIMIT];
 } FM_Q_WINDOW;
@@ -35,19 +41,23 @@ typedef struct {
 } FM_QUEUE;
 
 enum {
-    FM_Q_PUT=1, FM_Q_POLL, FM_Q_WAIT, FM_Q_DATA_SET, FM_Q_DATA_CLEAR,
+    FM_Q_POST_SEND=0, FM_Q_PUT=1, FM_Q_POLL, FM_Q_WAIT, FM_Q_DATA_SET, FM_Q_DATA_CLEAR,
     FM_Q_SCHEDULE, FM_Q_RUNNING, FM_Q_UNAVAILABLE, FM_Q_AVAILABLE,
     FM_Q_SCHED_TEST, FM_Q_QUEUE_TEST, FM_Q_AVAIL_TEST, FM_Q_FETCH_EMPTY,
     FM_Q_FETCH_PRESENT, FM_Q_SEND_PENDING, FM_Q_SEND_CLEAR, FM_Q_LOCK_TEST,
-    FM_Q_NOWAIT_SET, FM_Q_NOWAIT_CLEAR, FM_Q_DEVICE, FM_Q_UNSCHEDULE, FM_Q_IDLE
+    FM_Q_NOWAIT_SET, FM_Q_NOWAIT_CLEAR, FM_Q_DEVICE, FM_Q_UNSCHEDULE, FM_Q_IDLE,
+    FM_Q_SEND_OK, FM_Q_SEND_FAILED, FM_Q_CE_DE, FM_Q_UNIT_CHECK,
+    FM_Q_POST_WRITE_END, FM_Q_PENDING_FELL, FM_Q_SCHEDULED_ROSE,
+    FM_Q_UNAVAILABLE_FELL, FM_Q_RUNNING_ROSE
 };
 
-/* END codes 4 onward are the furthest initial validation reached.
+/* END codes 4 through 13 are the furthest initial validation reached.
  * A single bounded reason, never an address, candidate ID or per-task log.
  * Ignore earlier mismatches once a valid SVC binds. */
 enum {
     FM_Q_NO_SVC=4, FM_Q_DAT, FM_Q_PSA, FM_Q_ASCB, FM_Q_TSB,
-    FM_Q_BACKLINK, FM_Q_TERMINAL, FM_Q_EXTENSION, FM_Q_ACCOUNT, FM_Q_WORK
+    FM_Q_BACKLINK, FM_Q_TERMINAL, FM_Q_EXTENSION, FM_Q_ACCOUNT, FM_Q_WORK,
+    FM_Q_WORK_UNMAPPED=14
 };
 
 static inline void fm_q_lock(FM_QUEUE *q)
@@ -67,15 +77,10 @@ static inline void fm_q_stop(FM_QUEUE *q, unsigned reason)
     __atomic_store_n(&q->active, 0, __ATOMIC_RELAXED);
     q->window.ended = reason;
 }
-static inline int fm_q_arm(FM_QUEUE *q, unsigned unit, uint32_t token,
-                            const char *user, uint64_t start)
+static inline int fm_q_account(uint8_t account[8],const char *user)
 {
-    if (!start || !token || unit < 0xc0 || unit > 0xc6 || !user[0] || strlen(user)>8) return 0;
-    FM_Q_WINDOW w = {0};
-    w.start=start;
-    w.stage=FM_Q_NO_SVC;
-    w.token=token;
-    memset(w.account,0x40,8);
+    if (!user || !user[0] || strlen(user)>8) return 0;
+    memset(account,0x40,8);
     for (unsigned i=0; user[i]; i++) {
         unsigned c=(unsigned char)user[i];
         if (c>='A' && c<='I') c=c-'A'+0xc1;
@@ -86,8 +91,28 @@ static inline int fm_q_arm(FM_QUEUE *q, unsigned unit, uint32_t token,
         else if (c=='#') c=0x7b;
         else if (c=='$') c=0x5b;
         else return 0;
-        w.account[i]=(uint8_t)c;
+        account[i]=(uint8_t)c;
     }
+    return 1;
+}
+static inline int fm_q_authorized(FM_QUEUE *q,uint32_t token,uint64_t start,const char *user)
+{
+    uint8_t account[8];
+    if (!fm_q_account(account,user)) return 0;
+    fm_q_lock(q);
+    int ok=token && start && token==q->window.token && start==q->window.start &&
+        !memcmp(account,q->window.account,8);
+    fm_q_unlock(q);
+    return ok;
+}
+static inline int fm_q_arm(FM_QUEUE *q, unsigned unit, uint32_t token,
+                            const char *user, uint64_t start)
+{
+    FM_Q_WINDOW w = {0};
+    if (!start || !token || unit < 0xc0 || unit > 0xc6 || !fm_q_account(w.account,user)) return 0;
+    w.start=start;
+    w.stage=FM_Q_NO_SVC;
+    w.token=token;
     const uint8_t name[8]={0xc3,0xe4,0xe4,0xf0,0xc3,(uint8_t)(0xf0+(unit&15)),0x40,0x40};
     memcpy(w.unit,name,8);
     fm_q_lock(q);
@@ -111,24 +136,10 @@ static inline void fm_q_disconnect(FM_QUEUE *q, uint32_t token)
     }
     fm_q_unlock(q);
 }
-static inline FM_Q_WINDOW fm_q_finish(FM_QUEUE *q,uint32_t token,uint64_t start,unsigned ended)
-{
-    FM_Q_WINDOW result={0};
-    fm_q_lock(q);
-    if (token && q->window.token==token && q->window.start==start) {
-        if (!q->window.ended) fm_q_stop(q,ended);
-        result=q->window;
-        if (result.ended==1 && !result.binding.ascb && !result.skipped)
-            result.ended=result.stage;
-    }
-    fm_q_unlock(q);
-    return result;
-}
-
 /* Only aligned, in-page reads of explicitly mapped metadata. */
 static inline const uint8_t *fm_q_real(const FM_Q_MEMORY *m,uint32_t r,unsigned n)
 {
-    if (!n || (r&0xfff)+n>4096) return NULL;
+    if (!m->mem || !n || (r&0xfff)+n>4096) return NULL;
     if ((r&~4095u)==0 || (r&~4095u)==m->prefix) r^=m->prefix;
     if (r>m->last || n-1>m->last-r) return NULL;
     return m->mem+r;
@@ -141,7 +152,8 @@ static inline uint32_t fm_q_word(const uint8_t *p)
 {
     return (fm_q_byte(p)<<24)|(fm_q_byte(p+1)<<16)|(fm_q_byte(p+2)<<8)|fm_q_byte(p+3);
 }
-static inline const uint8_t *fm_q_map(const FM_Q_MEMORY *m,uint32_t v,unsigned n)
+static inline const uint8_t *fm_q_translate(const FM_Q_MEMORY *m,uint32_t v,unsigned n,
+                                             unsigned *invalid)
 {
     /* S/370 DAT, 4K pages, 64K or 1M segments. See dat.c. */
     unsigned fmt=m->cr0&0x00380000u;
@@ -152,12 +164,24 @@ static inline const uint8_t *fm_q_map(const FM_Q_MEMORY *m,uint32_t v,unsigned n
     if (!p) return NULL;
     uint32_t ste=fm_q_word(p);
     unsigned page=(v>>12)&(fmt ? 255 : 15);
-    if ((ste&0x0f000001u) || (fmt ? page>>4 : page)>(ste>>28)) return NULL;
+    if (ste&0x0f000000u) return NULL;
+    if (ste&1) {
+        if (invalid) *invalid=1;
+        return NULL;
+    }
+    if ((fmt ? page>>4 : page)>(ste>>28)) return NULL;
     p=fm_q_real(m,(ste&0xfffff8)+page*2,2);
     if (!p) return NULL;
     unsigned pte=(fm_q_byte(p)<<8)|fm_q_byte(p+1);
-    if (pte&8) return NULL;
+    if (pte&8) {
+        if (invalid) *invalid=2;
+        return NULL;
+    }
     return fm_q_real(m,((pte&0xfff0u)<<8)|((pte&6u)<<23)|(v&4095),n);
+}
+static inline const uint8_t *fm_q_map(const FM_Q_MEMORY *m,uint32_t v,unsigned n)
+{
+    return fm_q_translate(m,v,n,NULL);
 }
 static inline uint32_t fm_q_pointer(const FM_Q_MEMORY *m,uint32_t v)
 {
@@ -175,9 +199,14 @@ static inline unsigned fm_q_resolve(const FM_Q_MEMORY *m,const FM_Q_WINDOW *w,FM
 {
     unsigned fmt=m->cr0&0x00380000u;
     if ((m->cr0&0x00c00000u)!=0x00800000u || (fmt && fmt!=0x00100000u)) return FM_Q_DAT;
-    const uint8_t *p=fm_q_real(m,0x224,4); /* PSAAOLD */
-    if (!p || !(b->ascb=fm_q_word(p)&0xffffff)) return FM_Q_PSA;
-    p=fm_q_map(m,b->ascb,4);
+    /* Only the initial supervisor call can select an address space.
+     * END never assumes the selected task still owns the current PSA. */
+    b->ascb=w->binding.ascb;
+    if (!b->ascb) {
+        const uint8_t *psa=fm_q_real(m,0x224,4);
+        if (!psa || !(b->ascb=fm_q_word(psa)&0xffffff)) return FM_Q_PSA;
+    }
+    const uint8_t *p=fm_q_map(m,b->ascb,4);
     if (!p || fm_q_word(p)!=0xc1e2c3c2u) return FM_Q_ASCB;
     b->tsb=fm_q_pointer(m,b->ascb+60);
     if (!b->tsb) return FM_Q_TSB;
@@ -193,7 +222,39 @@ static inline unsigned fm_q_resolve(const FM_Q_MEMORY *m,const FM_Q_WINDOW *w,FM
     if (!b->logon || !fm_q_matches(m,b->logon,w->account)) return FM_Q_ACCOUNT;
     b->work=fm_q_pointer(m,b->ext+36);
     if (!b->work || b->work>0xffff00 || (b->work&3)) return FM_Q_WORK;
-    b->tom=fm_q_pointer(m,b->work+12);
+    /* Verify all identity fields and the work link before following it.
+     * An invalid translation is distinct from a new link or frame. */
+    const FM_Q_BINDING *bound=&w->binding;
+    if (bound->ascb && (bound->tsb!=b->tsb || bound->ext!=b->ext ||
+        bound->logon!=b->logon || bound->work!=b->work)) return FM_Q_WORK;
+    const uint32_t identity[]={b->ascb,b->ascb+60,b->tsb,b->tsb+104,b->tsb+96,
+        b->ascb+176,b->logon,b->ext+36,b->tsb+41,b->tsb+24};
+    const uint32_t work[]={b->work+12,b->work+0x90,b->work+0xb6,b->work+0xc2};
+    const unsigned first=sizeof identity/sizeof identity[0];
+    for (unsigned i=0;i<first+sizeof work/sizeof work[0];++i) {
+        unsigned invalid=0;
+        int link=i==first;
+        uint32_t field=i<first ? identity[i] : work[i-first];
+        p=fm_q_translate(m,field,link ? 4 : 1,&invalid);
+        if (!p) {
+            /* Only the single page containing every work field may be
+             * unavailable. Never use a previously translated frame. */
+            if (link && invalid && bound->ascb && ((b->work+12)>>12)==((b->work+0xc2)>>12)) {
+                b->work_invalid=invalid;
+                return FM_Q_WORK_UNMAPPED;
+            }
+            return FM_Q_WORK;
+        }
+        b->locations[i]=(uint32_t)(p-m->mem);
+        if (bound->ascb && bound->locations[i]!=b->locations[i]) return FM_Q_WORK;
+        if (link) b->tom=fm_q_word(p)&0xffffff;
+    }
+    if (b->tom>0xffffff-729 || (bound->tom && b->tom && bound->tom!=b->tom)) return FM_Q_WORK;
+    if (b->tom) {
+        p=fm_q_map(m,b->tom+728,2);
+        if (!p) return FM_Q_WORK;
+        b->tom_location=(uint32_t)(p-m->mem);
+    }
     return 0;
 }
 
@@ -202,56 +263,177 @@ static inline void fm_q_record(FM_Q_WINDOW *w,unsigned kind,unsigned flags)
     if (w->count<FM_DELIVERY_LIMIT) w->events[w->count++]=(uint16_t)((kind<<11)|flags);
     else if (w->skipped<UINT32_MAX) ++w->skipped;
 }
-static inline void fm_q_device(FM_QUEUE *q,uint32_t token,uint64_t start)
+static inline int fm_q_live(FM_QUEUE *q,uint64_t now)
+{
+    if (!fm_q_active(q)) return 0;
+    if (now<q->window.start || now-q->window.start>=FM_DELIVERY_NS) {
+        fm_q_stop(q,2);
+        return 0;
+    }
+    return 1;
+}
+static inline void fm_q_device(FM_QUEUE *q,uint32_t token,uint64_t start,uint64_t now)
 {
     fm_q_lock(q);
-    if (fm_q_active(q) && token==q->window.token && start==q->window.start)
-        fm_q_record(&q->window,FM_Q_DEVICE,0);
+    FM_Q_WINDOW *w=&q->window;
+    if (token==w->token && start==w->start && fm_q_live(q,now)) {
+        w->checkpoint=0;
+        ++w->in_flight;
+        w->bound_write=w->binding.ascb!=0;
+        fm_q_record(w,FM_Q_DEVICE,0);
+    }
     fm_q_unlock(q);
 }
 
-/* An operation on another address space must not contribute. After a
- * successful bind an identity change in this ASCB invalidates the sample. */
+/* A manager can be installed or retired while the terminal remains
+ * bound. A direct replacement of a live manager or its mapped operand
+ * is not an observed retirement. Never follow that replacement. */
+static inline int fm_q_same_terminal(const FM_Q_BINDING *a,const FM_Q_BINDING *b)
+{
+    if (a->ascb!=b->ascb || a->tsb!=b->tsb || a->ext!=b->ext ||
+        a->work!=b->work || a->logon!=b->logon ||
+        memcmp(a->locations,b->locations,sizeof a->locations)) return 0;
+    return !a->tom || !b->tom || (a->tom==b->tom && a->tom_location==b->tom_location);
+}
+
+/* Resolve the entire chain on both sides of a read. The saved translation
+ * context is usable only with the original storage and field mappings. */
+static inline void fm_q_observe(FM_QUEUE *q,const FM_Q_MEMORY *m,unsigned kind,uint32_t addr,
+                                unsigned offset)
+{
+    FM_Q_WINDOW *w=&q->window;
+    FM_Q_BINDING b={0}, check={0};
+    if (w->binding.ascb && ((uintptr_t)m->mem!=w->storage || m->last!=w->last ||
+        ((m->cr0^w->cr0)&0x00f80000u))) { fm_q_stop(q,3); return; }
+    unsigned failure=fm_q_resolve(m,w,&b);
+    if (failure) {
+        if (!w->binding.ascb && failure>w->stage) w->stage=failure;
+        if (failure==FM_Q_WORK_UNMAPPED && kind==FM_Q_POST_WRITE_END &&
+            w->checkpoint && !w->skipped && fm_q_resolve(m,w,&check)==failure &&
+            !memcmp(&b,&check,sizeof b)) {
+            fm_q_stop(q,FM_Q_WORK_UNMAPPED);
+            return;
+        }
+        if (w->binding.ascb) fm_q_stop(q,3);
+        return;
+    }
+    if (w->binding.ascb && !fm_q_same_terminal(&w->binding,&b)) { fm_q_stop(q,3); return; }
+    if (!w->binding.ascb && (kind<FM_Q_PUT || kind>FM_Q_WAIT)) return;
+    const uint8_t *f=fm_q_map(m,b.work+0x90,7), *io=fm_q_map(m,b.work+0xb6,1);
+    const uint8_t *poll=fm_q_map(m,b.work+0xc2,1), *input=fm_q_map(m,b.tsb+41,1);
+    const uint8_t *mode=fm_q_map(m,b.tsb+24,1);
+    if (!f || !io || !poll || !input || !mode) { fm_q_stop(q,3); return; }
+    unsigned a=fm_q_byte(f), d=fm_q_byte(f+3), e=fm_q_byte(f+6), g=fm_q_byte(io);
+    unsigned flags=!!(d&64) | (!!(a&64)<<1) | (!!(a&32)<<2) | (!!(e&8)<<3) |
+        (!!(d&32)<<4) | (!!(fm_q_byte(poll)&64)<<5) | (!!(g&32)<<6) | ((g&1)<<7) |
+        (!!(fm_q_byte(input)&64)<<8) | (!!(fm_q_byte(mode)&2)<<9) | (!!(e&16)<<10);
+    if (fm_q_resolve(m,w,&check) || memcmp(&b,&check,sizeof b)) { fm_q_stop(q,3); return; }
+    /* Resolve twice before adopting any change. CR1 is a translation
+     * designator, not task identity. Keep the last verified translation
+     * for END even when the processor has since switched tasks. */
+    if (!w->binding.ascb) {
+        w->storage=(uintptr_t)m->mem;
+        w->last=m->last;
+        __atomic_store_n(&q->work,b.work,__ATOMIC_RELAXED);
+    }
+    w->binding=b;
+    w->prefix=m->prefix;
+    w->cr0=m->cr0;
+    w->cr1=m->cr1;
+    __atomic_store_n(&q->tom,b.tom,__ATOMIC_RELAXED);
+    if (kind>FM_Q_WAIT && kind!=FM_Q_POST_WRITE_END) {
+        if (offset==729) {
+            if (!b.tom || addr!=b.tom+729) return;
+            const uint8_t *op=fm_q_map(m,addr-1,2);
+            if (!op || (uint32_t)(op-m->mem)!=b.tom_location || fm_q_byte(op)!=2) return;
+        } else if (addr!=b.work+offset) return;
+    }
+    if (kind==FM_Q_POST_SEND) {
+        /* Keep 23,25,0 adjacent. The checkpoint is independent of the
+         * instruction-to-instruction and final transition comparisons. */
+        fm_q_record(w,kind,flags);
+        w->checkpoint=!w->skipped;
+        return;
+    }
+    if (w->bound_write) {
+        unsigned rose=flags & ~w->flags, fell=w->flags & ~flags;
+        if (fell&64) fm_q_record(w,FM_Q_PENDING_FELL,flags);
+        if (rose&2) fm_q_record(w,FM_Q_SCHEDULED_ROSE,flags);
+        if (fell&4) fm_q_record(w,FM_Q_UNAVAILABLE_FELL,flags);
+        if (rose&8) fm_q_record(w,FM_Q_RUNNING_ROSE,flags);
+    }
+    w->flags=flags;
+    fm_q_record(w,kind,flags);
+}
+
+/* The console handler has assigned unit status. These markers do not
+ * certify presentation of a channel interrupt or a VTAM callback. */
+static inline void fm_q_complete(FM_QUEUE *q,uint32_t token,uint64_t start,int ok,
+                                 const uint8_t *mem,uint64_t last,uint64_t now)
+{
+    fm_q_lock(q);
+    FM_Q_WINDOW *w=&q->window;
+    if (token==w->token && start==w->start && w->in_flight && fm_q_live(q,now)) {
+        --w->in_flight;
+        fm_q_record(w,ok ? FM_Q_SEND_OK : FM_Q_SEND_FAILED,0);
+        fm_q_record(w,ok ? FM_Q_CE_DE : FM_Q_UNIT_CHECK,0);
+        if (ok && w->bound_write && !w->in_flight) {
+            FM_Q_MEMORY m={mem,last,w->prefix,w->cr0,w->cr1};
+            fm_q_observe(q,&m,FM_Q_POST_SEND,0,0);
+        }
+    }
+    fm_q_unlock(q);
+}
+
 static inline void fm_q_sample(FM_QUEUE *q,const FM_Q_MEMORY *m,unsigned kind,uint32_t addr,
                                unsigned offset,uint64_t now)
 {
     fm_q_lock(q);
     FM_Q_WINDOW *w=&q->window;
-    if (!fm_q_active(q) || now<w->start) goto done;
-    if (now-w->start>=FM_DELIVERY_NS) { fm_q_stop(q,2); goto done; }
-    const uint8_t *psa=fm_q_real(m,0x224,4);
-    if (w->binding.ascb && (!psa || (fm_q_word(psa)&0xffffff)!=w->binding.ascb)) goto done;
-    FM_Q_BINDING b={0};
-    unsigned failure=fm_q_resolve(m,w,&b);
-    if (failure) {
-        if (!w->binding.ascb && failure>w->stage) w->stage=failure;
-        if (w->binding.ascb) fm_q_stop(q,3);
-        goto done;
+    if (!fm_q_live(q,now)) goto done;
+    if (w->binding.ascb) {
+        const uint8_t *psa=fm_q_real(m,0x224,4);
+        if (!psa) { fm_q_stop(q,3); goto done; }
+        if ((fm_q_word(psa)&0xffffff)!=w->binding.ascb) {
+            /* A supervisor may operate on the shared manager field while
+             * another ASCB is current. Require the identical physical byte.
+             * No foreign service call or unrelated alias can select a task. */
+            if (kind<=FM_Q_WAIT || !w->bound_write || (uintptr_t)m->mem!=w->storage ||
+                m->last!=w->last) goto done;
+            FM_Q_MEMORY bound={m->mem,w->last,w->prefix,w->cr0,w->cr1};
+            const uint8_t *target=fm_q_map(m,addr,1);
+            if (target && target==fm_q_map(&bound,addr,1))
+                fm_q_observe(q,&bound,kind,addr,offset);
+            goto done;
+        }
     }
-    if (w->binding.ascb && (b.work!=w->binding.work || b.tsb!=w->binding.tsb ||
-                            b.ext!=w->binding.ext || b.logon!=w->binding.logon)) { fm_q_stop(q,3); goto done; }
-    if (kind>FM_Q_WAIT) {
-        if (!w->binding.ascb) goto done;
-        if (offset==729) {
-            if (!b.tom || addr!=b.tom+729) goto done;
-            const uint8_t *op=fm_q_map(m,addr-1,1);
-            if (!op || fm_q_byte(op)!=2) goto done;
-        } else if (addr!=b.work+offset) goto done;
-    }
-    w->binding=b;
-    __atomic_store_n(&q->work,b.work,__ATOMIC_RELAXED);
-    __atomic_store_n(&q->tom,b.tom,__ATOMIC_RELAXED);
-    const uint8_t *f=fm_q_map(m,b.work+0x90,7), *io=fm_q_map(m,b.work+0xb6,1);
-    const uint8_t *poll=fm_q_map(m,b.work+0xc2,1), *input=fm_q_map(m,b.tsb+41,1);
-    const uint8_t *mode=fm_q_map(m,b.tsb+24,1);
-    if (!f || !io || !poll || !input || !mode) { fm_q_stop(q,3); goto done; }
-    unsigned a=fm_q_byte(f), d=fm_q_byte(f+3), e=fm_q_byte(f+6), g=fm_q_byte(io);
-    unsigned flags=!!(d&64) | (!!(a&64)<<1) | (!!(a&32)<<2) | (!!(e&8)<<3) |
-        (!!(d&32)<<4) | (!!(fm_q_byte(poll)&64)<<5) | (!!(g&32)<<6) | ((g&1)<<7) |
-        (!!(fm_q_byte(input)&64)<<8) | (!!(fm_q_byte(mode)&2)<<9) | (!!(e&16)<<10);
-    fm_q_record(w,kind,flags);
+    fm_q_observe(q,m,kind,addr,offset);
 done:
     fm_q_unlock(q);
+}
+
+/* Caller holds the configuration and device locks. Only current storage
+ * supplied by the caller may be dereferenced. Repeat END is idempotent. */
+static inline FM_Q_WINDOW fm_q_finish(FM_QUEUE *q,uint32_t token,uint64_t start,unsigned ended,
+                                      const uint8_t *mem,uint64_t last,uint64_t now)
+{
+    FM_Q_WINDOW result={0};
+    fm_q_lock(q);
+    FM_Q_WINDOW *w=&q->window;
+    if (token && w->token==token && w->start==start) {
+        if (!w->ended && fm_q_live(q,now)) {
+            if (ended==1 && w->bound_write && !w->in_flight) {
+                FM_Q_MEMORY m={mem,last,w->prefix,w->cr0,w->cr1};
+                fm_q_observe(q,&m,FM_Q_POST_WRITE_END,0,0);
+            }
+            if (!w->ended) fm_q_stop(q,ended);
+        }
+        result=*w;
+        if (result.ended==1 && !result.binding.ascb && !result.skipped)
+            result.ended=result.stage;
+    }
+    fm_q_unlock(q);
+    return result;
 }
 
 /* SI instructions at the mapped flag fields. Test events witness an
@@ -296,9 +478,21 @@ static inline void fm_q_instruction(FM_QUEUE *q,const uint8_t *mem,uint64_t last
         if (!base || addr!=base+729) return;
     }
     unsigned off=addr-base;
-    unsigned kind=fm_q_event(op,off,mask,value);
-    if (!kind) return;
     FM_Q_MEMORY m={mem,last,prefix,cr0,cr1};
-    fm_q_sample(q,&m,kind,addr,off,fm_delivery_now());
+    if (op==0x95) {
+        unsigned kind=fm_q_event(op,off,mask,value);
+        if (kind) fm_q_sample(q,&m,kind,addr,off,fm_delivery_now());
+        return;
+    }
+    if (off!=0x90 && off!=0x93 && off!=0x96 && off!=0xb6 && off!=0xc2) return;
+    /* Compound SI operations affect multiple flags. Retain the original
+     * event vocabulary and emit only the monitored bits in the operand. */
+    unsigned bits=(op==0x94 ? ~mask : mask)&0x68;
+    for (unsigned bit=64;bit>=8 && bits;bit>>=1) {
+        if (!(bits&bit)) continue;
+        bits&=~bit;
+        unsigned kind=fm_q_event(op,off,op==0x94 ? 255^bit : bit,value);
+        if (kind) fm_q_sample(q,&m,kind,addr,off,fm_delivery_now());
+    }
 }
 #endif
