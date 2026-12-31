@@ -38,6 +38,31 @@
 /*-------------------------------------------------------------------*/
 
 /*-------------------------------------------------------------------*/
+/* Shift the 31 numeric bits and retain the sign for SLA and SLAK.    */
+/* The caller supplies a six-bit shift count. Return the resulting CC.*/
+/*-------------------------------------------------------------------*/
+static inline int shift_left_arithmetic_32( U32* result, U32 operand, unsigned count )
+{
+    const U32 numeric_mask = 0x7FFFFFFF;
+    const U32 sign = operand & 0x80000000;
+    const U32 numeric = operand & numeric_mask;
+
+    if (count > 31)
+    {
+        /* A negative operand has shifted out at least one inserted zero. */
+        *result = sign;
+        return operand != 0 ? 3 : 0;
+    }
+
+    const U32 discarded_mask = numeric_mask ^ (numeric_mask >> count);
+    *result = sign | ((numeric << count) & numeric_mask);
+
+    if ((numeric & discarded_mask) != (sign ? discarded_mask : 0))
+        return 3;
+    return sign ? 1 : (*result ? 2 : 0);
+}
+
+/*-------------------------------------------------------------------*/
 /* Add two unsigned fullwords giving an unsigned fullword result     */
 /* and return the condition code for the AL or ALR instruction       */
 /*-------------------------------------------------------------------*/
