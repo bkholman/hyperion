@@ -1856,10 +1856,10 @@ static bool ckd_position_sector(DEVBLK *dev, BYTE sector)
     if (sector != 0)
     {
         int position = ckd_first_count_position(type);
-        /* IBM 3350 OPER 203-205.  Reconnect three sectors early and
-           allow the 14 byte periods preceding the count address mark. */
+        /* IBM 3350 OPER 203-205. Reconnect three sectors early on
+           the 128-sector ring, then allow the count address mark. */
         int target = type->devt == 0x3350 ?
-            (sector - 3) * ckd_sector_width(type) + 14 :
+            ((sector + type->sectors - 3) % type->sectors) * ckd_sector_width(type) + 14 :
             sector * ckd_sector_width(type);
 
         for (;;)
