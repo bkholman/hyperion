@@ -1304,6 +1304,9 @@ PF_IDATYPE;
 /* Telnet Control Block                                              */
 /*-------------------------------------------------------------------*/
 #define TTYPE_LEN TELNET_MAX_TTYPE_LEN  /* (just a shorter name)     */
+#if defined(__APPLE__)
+#include "fmhost_delivery.h"
+#endif
 struct TELNET {
 
         char    tt1st[TTYPE_LEN+1];     /* Client's first term type  */
@@ -1339,6 +1342,9 @@ struct TELNET {
         BYTE    overrun;                /* Unexpected extra data     */
         bool    fmhost_lan;             /* MainOS LAN user terminal  */
         bool    fmhost_waiting_vtam;    /* Awaiting native sign-on   */
+#if defined(__APPLE__)
+        FM_DELIVERY fmhost_delivery;
+#endif
         U32     fmhost_connection;     /* Local supervisor token    */
 };
 

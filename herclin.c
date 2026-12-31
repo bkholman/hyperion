@@ -99,6 +99,42 @@ static void fmhost_inspection_reply( const char* format, ... )
 
 /* Managed MainOS terminals have a fresh VTAM session per connection. The
  * supervisor releases the display only after VTAM reports it inactive. */
+/* Fixed supervisor request. Capture starts only after a validated seat
+ * binding. A stale connection cannot inspect its successor on the same CUU. */
+static bool fmhost_delivery_request(const char *command)
+{
+    const char prefix[] = "FMHOSTDLV1 ";
+    if (strncmp(command, prefix, sizeof(prefix) - 1)) return false;
+#if defined(__APPLE__)
+    char action[5], id[37], extra;
+    unsigned address, token;
+    FM_DELIVERY copy = {0};
+    int ok = 0;
+    if (sscanf(command + sizeof(prefix) - 1, "%4s %36[0-9A-F-] %4x %10u %c",
+               action, id, &address, &token, &extra) != 4 || strlen(id) != 36 ||
+        address < 0xC0 || address > 0xC6 || !token ||
+        (strcmp(action, "ARM") && strcmp(action, "END"))) return true;
+    obtain_lock(&sysblk.config);
+    DEVBLK *dev = find_device_by_devnum(0, (U16)address);
+    if (dev && dev->devtype == 0x3270) {
+        OBTAIN_DEVLOCK(dev);
+        TELNET *t = dev->tn;
+        if (dev->connected && t && !t->fmhost_lan && t->fmhost_connection == token) {
+            if (!strcmp(action, "ARM"))
+                ok = !t->fmhost_waiting_vtam && fm_delivery_arm(&t->fmhost_delivery, id, fm_delivery_now());
+            else ok = fm_delivery_finish(&t->fmhost_delivery, id, fm_delivery_now());
+            if (ok) copy = t->fmhost_delivery;
+        }
+        RELEASE_DEVLOCK(dev);
+    }
+    release_lock(&sysblk.config);
+    fmhost_inspection_reply("FMHOSTDLV1 %s %s %04X %u %u %u %u %u %u %u %u %u\n",
+        action, id, address, token, ok, copy.writes, copy.chained, copy.held,
+        copy.sent, copy.failed, copy.skipped, copy.finished);
+#endif
+    return true;
+}
+
 static bool fmhost_vtam_terminal(const char* command, COMMANDHANDLER process_command)
 {
     static const char prefix[] = "FMHOST32702 ";
@@ -480,7 +516,7 @@ int main( int argc, char* argv[] )
                        fmhost_inspect_disassembly( cmdbuf ) || fmhost_execute_debugger( cmdbuf ) ||
                        fmhost_inspect_machine_registers( cmdbuf ) || fmhost_power_off( cmdbuf ) ||
                        fmhost_change_tape( cmdbuf ) || fmhost_operator_console( cmdbuf ) ||
-                       fmhost_vtam_terminal( cmdbuf, process_command ))))
+                       fmhost_delivery_request( cmdbuf ) || fmhost_vtam_terminal( cmdbuf, process_command ))))
                     process_command( cmdbuf );
 
                 kb_data_ready = false;

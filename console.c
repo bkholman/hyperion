@@ -4223,6 +4223,17 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
            deactivated the terminal. The first new display comes from VTAM. */
         OBTAIN_DEVLOCK(dev);
         bool waiting_vtam = dev->tn && dev->tn->fmhost_waiting_vtam;
+#if defined(__APPLE__)
+        uint64_t delivery_start = 0;
+        U32 delivery_token = 0;
+        if (dev->tn && dev->tn->fmhost_delivery.start &&
+            fm_delivery_begin(&dev->tn->fmhost_delivery, (flags | chained) & CCW_FLAGS_CD,
+                              waiting_vtam, fm_delivery_now()))
+        {
+            delivery_start = dev->tn->fmhost_delivery.start;
+            delivery_token = dev->tn->fmhost_connection;
+        }
+#endif
         RELEASE_DEVLOCK(dev);
         if (waiting_vtam)
         {
@@ -4304,7 +4315,17 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
         len += num;
 
         /* Send the data to the client */
-        if (!sendto_client( dev->tn, buf, len ))
+        bool delivery_ok = sendto_client( dev->tn, buf, len );
+#if defined(__APPLE__)
+        if (delivery_start)
+        {
+            OBTAIN_DEVLOCK(dev);
+            if (dev->tn && dev->tn->fmhost_connection == delivery_token)
+                fm_delivery_sent(&dev->tn->fmhost_delivery, delivery_start, delivery_ok);
+            RELEASE_DEVLOCK(dev);
+        }
+#endif
+        if (!delivery_ok)
         {
             /* Return with Unit Check status if the send failed */
             dev->sense[0] = SENSE_DC;
