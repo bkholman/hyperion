@@ -3599,6 +3599,7 @@ CCKD_L2ENT      l2;                     /* Level 2 entry             */
         CCKD_STAT_ADD( cckd->totreads, 1 );
         CCKD_STAT_ADD( cckdblk.stats_reads, 1 );
         CCKD_STAT_ADD( cckdblk.stats_readbytes, rc );
+        CCKD_STAT_ADD( cckd->totreadbytes, rc );
         if (cckd->notnull == 0 && trk > 1) cckd->notnull = 1;
     }
     else
@@ -3691,6 +3692,7 @@ int             size;                   /* Size of new track         */
         CCKD_STAT_ADD( cckd->totwrites, 1 );
         CCKD_STAT_ADD( cckdblk.stats_writes, 1 );
         CCKD_STAT_ADD( cckdblk.stats_writebytes, rc );
+        CCKD_STAT_ADD( cckd->totwritebytes, rc );
     }
     else
     {

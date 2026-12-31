@@ -211,6 +211,8 @@ struct CCKD64_EXT {                     /* Ext for compressed ckd    */
         int              writes[CCKD_MAX_SF+1];  /* Nbr track writes */
         CCKD64_L1ENT    *L1tab[CCKD_MAX_SF+1];   /* Level 1 tables   */
         CCKD64_DEVHDR    cdevhdr[CCKD_MAX_SF+1]; /* cckd device hdr  */
+        U64              totreadbytes;  /* Track image bytes read    */
+        U64              totwritebytes; /* Track image bytes written */
 };
 
 /*-------------------------------------------------------------------*/
