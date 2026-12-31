@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: QPL-1.0
+# Copyright 2026 Dezota LLC
+#
+# Run DIAG X'308' STORE twice, using function 6 in GR4.
+# GR2 holds the address of each aligned IPL parameter block.
+# Display the LOADPARM field at +X'10', both return codes and the configured value.
+
+archlvl z
+loadparm ABC123
+r 1a0=00000001800000000000000000000200
+r 1d0=00020001800000000000000000000BAD
+r 200=5820026041400006832403085030026858200264832403085030026CB2B20240
+r 240=00020001800000000000000000000000
+r 260=0000100000002000
+
+restart
+pause 1
+r 1010.8
+r 2010.8
+r 268.8
+
+loadparm
+quit
