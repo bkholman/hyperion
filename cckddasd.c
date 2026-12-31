@@ -1286,12 +1286,12 @@ cckd_read_trk_retry:
                     ra, fnd, trk, buf, buf[0], buf[1], buf[2], buf[3], buf[4]);
 
         cckdblk.stats_switches++;  cckd->switches++;
-        cckdblk.stats_cachehits++; cckd->cachehits++;
+        CCKD_STAT_ADD( cckdblk.stats_cachehits, 1 ); cckd->cachehits++;
 
         /* if read/write is in progress then wait for it to finish */
         while (cache_getflag(CACHE_DEVBUF, fnd) & CCKD_CACHE_IOBUSY)
         {
-            cckdblk.stats_iowaits++;
+            CCKD_STAT_ADD( cckdblk.stats_iowaits, 1 );
             CCKD_TRACE( "%d rdtrk[%d] %d waiting for %s", ra, fnd, trk,
                         cache_getflag(CACHE_DEVBUF, fnd) & CCKD_CACHE_READING ?
                         "read" : "write");
@@ -1328,7 +1328,7 @@ cckd_read_trk_retry:
         if (!ra) release_lock (&cckd->cckdiolock);
         cckd_flush_cache_all();
         cache_lock (CACHE_DEVBUF);
-        cckdblk.stats_cachewaits++;
+        CCKD_STAT_ADD( cckdblk.stats_cachewaits, 1 );
         cache_wait (CACHE_DEVBUF);
         if (!ra)
         {
@@ -1358,7 +1358,7 @@ cckd_read_trk_retry:
     if (!ra)
     {
         cckdblk.stats_switches++; cckd->switches++;
-        cckdblk.stats_cachemisses++;
+        CCKD_STAT_ADD( cckdblk.stats_cachemisses, 1 );
         cache_setflag(CACHE_DEVBUF, lru, ~0, CCKD_CACHE_ACTIVE|CCKD_CACHE_USED);
     }
     cache_setflag(CACHE_DEVBUF, lru, ~CACHE_TYPE,
@@ -3596,9 +3596,9 @@ CCKD_L2ENT      l2;                     /* Level 2 entry             */
             goto cckd_read_trkimg_error;
 
         cckd->reads[sfx]++;
-        cckd->totreads++;
-        cckdblk.stats_reads++;
-        cckdblk.stats_readbytes += rc;
+        CCKD_STAT_ADD( cckd->totreads, 1 );
+        CCKD_STAT_ADD( cckdblk.stats_reads, 1 );
+        CCKD_STAT_ADD( cckdblk.stats_readbytes, rc );
         if (cckd->notnull == 0 && trk > 1) cckd->notnull = 1;
     }
     else
@@ -3688,9 +3688,9 @@ int             size;                   /* Size of new track         */
             return -1;
 
         cckd->writes[sfx]++;
-        cckd->totwrites++;
-        cckdblk.stats_writes++;
-        cckdblk.stats_writebytes += rc;
+        CCKD_STAT_ADD( cckd->totwrites, 1 );
+        CCKD_STAT_ADD( cckdblk.stats_writes, 1 );
+        CCKD_STAT_ADD( cckdblk.stats_writebytes, rc );
     }
     else
     {
@@ -5078,8 +5078,8 @@ int             free_count=0;           /* Total number free spaces  */
 
         , usize ? (ufree * 100) / usize : 999
         , (S64)free_count
-        , cckd->totreads
-        , cckd->totwrites
+        , CCKD_STAT_READ( cckd->totreads )
+        , CCKD_STAT_READ( cckd->totwrites )
         , cckd->totl2reads
         , cckd->cachehits
         , cckd->switches
@@ -6628,11 +6628,11 @@ void cckd_command_stats()
     WRMSG( HHC00347, "I", "cckd stats:" );
 
     MSGBUF( msgbuf, "  reads....%10"PRId64" Kbytes...%10"PRId64,
-                    cckdblk.stats_reads, cckdblk.stats_readbytes >> SHIFT_1K );
+                    CCKD_STAT_READ( cckdblk.stats_reads ), CCKD_STAT_READ( cckdblk.stats_readbytes ) >> SHIFT_1K );
     WRMSG( HHC00347, "I", msgbuf );
 
     MSGBUF( msgbuf, "  writes...%10"PRId64" Kbytes...%10"PRId64,
-                    cckdblk.stats_writes, cckdblk.stats_writebytes >> SHIFT_1K );
+                    CCKD_STAT_READ( cckdblk.stats_writes ), CCKD_STAT_READ( cckdblk.stats_writebytes ) >> SHIFT_1K );
     WRMSG( HHC00347, "I", msgbuf );
 
     MSGBUF( msgbuf, "  readaheads%9"PRId64" misses...%10"PRId64,
@@ -6644,7 +6644,7 @@ void cckd_command_stats()
     WRMSG( HHC00347, "I", msgbuf );
 
     MSGBUF( msgbuf, "  cachehits%10"PRId64" misses...%10"PRId64,
-                    cckdblk.stats_cachehits, cckdblk.stats_cachemisses );
+                    CCKD_STAT_READ( cckdblk.stats_cachehits ), CCKD_STAT_READ( cckdblk.stats_cachemisses ) );
     WRMSG( HHC00347, "I", msgbuf );
 
     MSGBUF( msgbuf, "  l2 hits..%10"PRId64" misses...%10"PRId64,
@@ -6652,7 +6652,7 @@ void cckd_command_stats()
     WRMSG( HHC00347, "I", msgbuf );
 
     MSGBUF( msgbuf, "  waits............   i/o......%10"PRId64" cache....%10"PRId64,
-                    cckdblk.stats_iowaits, cckdblk.stats_cachewaits );
+                    CCKD_STAT_READ( cckdblk.stats_iowaits ), CCKD_STAT_READ( cckdblk.stats_cachewaits ) );
     WRMSG( HHC00347, "I", msgbuf );
 
     MSGBUF( msgbuf, "  garbage collector   moves....%10"PRId64" Kbytes...%10"PRId64,

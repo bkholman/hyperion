@@ -86,6 +86,7 @@ static void fmhost_inspection_reply( const char* format, ... )
 
 #include "fmhost_device_inspection.h"
 #include "fmhost_rates.h"
+#include "fmhost_dasd.h"
 #include "fmhost_storage_inspection.h"
 #include "fmhost_execution.h"
 #include "fmhost_disassembly.h"
@@ -445,6 +446,7 @@ int main( int argc, char* argv[] )
                     FMHOST_DEVICE_PREFIX "READY\n"
                     FMHOST_DEVICE_DETAIL_PREFIX "READY\n"
                     FMHOST_RATES_PREFIX "READY\n"
+                    FMHOST_DASD_PREFIX "READY\n"
                     FMHOST_STORAGE_PREFIX "READY\n"
                     FMHOST_DISASSEMBLY_PREFIX "READY\n"
                     FMHOST_EXECUTION_PREFIX "READY\n"
@@ -479,6 +481,7 @@ int main( int argc, char* argv[] )
                 if (!hercules_has_exited &&
                     !(fmhost_inspection_enabled &&
                         (fmhost_inspect_psw( cmd ) || fmhost_inspect_devices( cmd ) || fmhost_inspect_rates( cmd ) ||
+                         fmhost_inspect_dasd( cmd ) ||
                             fmhost_inspect_storage( cmd ) || fmhost_inspect_disassembly( cmd ) ||
                             fmhost_execute_debugger( cmd ) ||
                             fmhost_change_tape( cmd ) || fmhost_vtam_terminal( cmd, process_command ))))

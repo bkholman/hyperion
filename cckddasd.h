@@ -34,6 +34,17 @@
 CCKD_DLL_IMPORT  CCKDBLK  cckdblk;
 CCKD_DLL_IMPORT  int      gctab[5];
 
+/* Host samples these counters while device threads are active. Relaxed
+ * atomics preserve independent counters without blocking a device worker. */
+#if defined( __APPLE__ )
+  #define CCKD_STAT_ADD( field, value ) ((void) __atomic_fetch_add( &(field), (value), __ATOMIC_RELAXED ))
+  #define CCKD_STAT_READ( field )       __atomic_load_n( &(field), __ATOMIC_RELAXED )
+#else
+  #define CCKD_STAT_ADD( field, value ) ((void) ((field) += (value)))
+  #define CCKD_STAT_READ( field )       (field)
+#endif
+
+
 extern char*         compname   [];
 extern CCKD_L2ENT    empty_l2   [ CKD_NULLTRK_FMTMAX + 1 ][256];
 extern CCKD64_L2ENT  empty64_l2 [ CKD_NULLTRK_FMTMAX + 1 ][256];
