@@ -3486,15 +3486,12 @@ DEF_INST(compare_logical_character_long)
 
         SET_GR_A( r1, regs, addr1 );
 
-        if ( regs->GR_LA24( r1+1 ) >= out_amt)
-             regs->GR_LA24( r1+1 ) -= out_amt;
-        else regs->GR_LA24( r1+1 ) = 0;
-
-        SET_GR_A( r2, regs, addr2 );
-
-        if ( regs->GR_LA24( r2+1 ) >= out_amt)
-             regs->GR_LA24( r2+1 ) -= out_amt;
-        else regs->GR_LA24( r2+1 ) = 0;
+        regs->GR_LA24( r1+1 ) -= out_amt;
+        if (r2 != r1)
+        {
+            SET_GR_A( r2, regs, addr2 );
+            regs->GR_LA24( r2+1 ) -= out_amt;
+        }
     }
 
     // Now compare the padded part, if needed
@@ -3543,6 +3540,14 @@ DEF_INST(compare_logical_character_long)
         ASSERT( total >= MAX_CPU_AMT );   // (sanity check)
         SET_PSW_IA_AND_MAYBE_IP( regs, PSW_IA_FROM_IP( regs, -REAL_ILC( regs )));
     }
+#if __GEN_ARCH == 370
+    else
+    {
+        /* Completion clears the high address byte even for empty operands. */
+        regs->GR_L( r1 ) &= AMASK24;
+        regs->GR_L( r2 ) &= AMASK24;
+    }
+#endif
 
     // Set the condition code and return
 
@@ -3577,7 +3582,6 @@ DEF_INST(compare_logical_long_extended)
     U32   in_amt;               // Work (amount to be compared)
     U32   out_amt;              // Work (amount that was found equal)
     U64   total = 0;            // TOTAL amount compared so far
-    GREG  wlen1, wlen3;         // Work length (current reg length)
     int   rc = 0;               // memcmp() return code
 
     RS( inst, regs, r1, r3, b2, effective_addr2 );
@@ -3624,27 +3628,22 @@ DEF_INST(compare_logical_long_extended)
     in_amt = unpadded_len <  MAX_CPU_AMT
             ? unpadded_len :  MAX_CPU_AMT;
 
-    rc = ARCH_DEP( mem_cmp )( regs, addr1, r1, addr2, r3, in_amt,
-                                                        &out_amt );
-    addr1 += out_amt;
-    addr1 &= ADDRESS_MAXWRAP( regs );
-    addr2 += out_amt;
-    addr2 &= ADDRESS_MAXWRAP( regs );
+    out_amt = 0;
+    if (in_amt)
+        rc = ARCH_DEP( mem_cmp )( regs, addr1, r1, addr2, r3, in_amt,
+                                                            &out_amt );
+    addr1 = (addr1 + out_amt) & ADDRESS_MAXWRAP( regs );
+    addr2 = (addr2 + out_amt) & ADDRESS_MAXWRAP( regs );
     total += out_amt;
 
-    // Update register values
-
+    /* An aliased pair describes one address and residual length. */
     SET_GR_A( r1, regs, addr1 );
-    wlen1 = GR_A( r1+1, regs );
-    if ( wlen1 >= out_amt)
-            SET_GR_A( r1+1, regs, wlen1 - out_amt);
-    else SET_GR_A( r1+1, regs, 0);
-
-    SET_GR_A( r3, regs, addr2 );
-    wlen3 = GR_A( r3+1, regs );
-    if ( wlen3 >= out_amt)
-            SET_GR_A( r3+1, regs, wlen3 - out_amt);
-    else SET_GR_A( r3+1, regs, 0);
+    SET_GR_A( r1+1, regs, len1 - out_amt );
+    if (r3 != r1)
+    {
+        SET_GR_A( r3, regs, addr2 );
+        SET_GR_A( r3+1, regs, len2 - out_amt );
+    }
 
     // Now compare the padded part, if needed
 
@@ -3681,7 +3680,7 @@ DEF_INST(compare_logical_long_extended)
     }
 
     // Set the condition code and return
-    if (rc == 0 && total >= MAX_CPU_AMT )
+    if (rc == 0 && total < unpadded_len + padded_len)
         regs->psw.cc = 3;
     else
         regs->psw.cc = (!rc ? 0 : (rc < 0 ? 1 : 2));
@@ -4263,6 +4262,7 @@ DEF_INST( compare_until_substring_equal )
     VADR    eqaddr1, eqaddr2;       // Address of equal substring
     S64     len1, len2;             // Operand lengths
     S64     remlen1, remlen2;       // Lengths remaining
+    bool    neglen1, neglen2;       // Negative lengths supply padding
     BYTE    byte1, byte2;           // Operand bytes
     BYTE    pad;                    // Padding byte
     BYTE    sublen;                 // Substring length
@@ -4296,9 +4296,27 @@ DEF_INST( compare_until_substring_equal )
     SET_GR_A( r1, regs, addr1 );
     SET_GR_A( r2, regs, addr2 );
 
-    /* Load signed operand lengths from R1+1 and R2+1 */
-    len1 = GR_A( r1+1, regs );
-    len2 = GR_A( r2+1, regs );
+    /* Load signed lengths in the active addressing mode. */
+#if defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
+    if (regs->psw.amode64)
+    {
+        len1 = (S64)regs->GR_G( r1+1 );
+        len2 = (S64)regs->GR_G( r2+1 );
+    }
+    else
+#endif
+    {
+        len1 = (S32)regs->GR_L( r1+1 );
+        len2 = (S32)regs->GR_L( r2+1 );
+    }
+
+    /* A negative length is unchanged in its register and acts as zero. */
+    neglen1 = len1 < 0;
+    neglen2 = len2 < 0;
+    if (neglen1)
+        len1 = 0;
+    if (neglen2)
+        len2 = 0;
 
     /* Initialize equal string addresses and lengths */
     eqaddr1 = addr1;
@@ -4314,7 +4332,7 @@ DEF_INST( compare_until_substring_equal )
     }
 
     /* If both operand lengths are zero, exit with condition code 2 */
-    if (len1 <= 0 && len2 <= 0)
+    if (len1 == 0 && len2 == 0)
     {
         regs->psw.cc = 2;
         return;
@@ -4328,7 +4346,7 @@ DEF_INST( compare_until_substring_equal )
     }
 
     /* Process operands from left to right */
-    for (i=0; len1 > 0 || len2 > 0 ; i++)
+    for (i=0; len1 > 0 || len2 > 0;)
     {
 #if CUSE_DEBUG
          logmsg("CUSE: addr1=%X, len1=%ld, addr2=%X, len2=%ld, equlen=%ld, eqaddr1=%X, remlen1=%ld, eqaddr2=%X, remlen2=%ld, i=%d \n",
@@ -4342,11 +4360,15 @@ DEF_INST( compare_until_substring_equal )
             break;
         }
 
-        /* interrupt and cc=3 checks: last comparision was unequal */
-        if ( equlen == 0 )
+        /* When no run is active, the current pairs start a new candidate. */
+        if (equlen == 0)
         {
-            /* If 4096 bytes have been compared, and the last bytes
-            compared were unequal, exit with condition code 3 */
+            eqaddr1 = addr1;
+            eqaddr2 = addr2;
+            remlen1 = len1;
+            remlen2 = len2;
+
+            /* Pause at the work limit after an unequal comparison. */
             if (i >= CUSE_MAX)
             {
                 cc = 3;
@@ -4361,9 +4383,9 @@ DEF_INST( compare_until_substring_equal )
         /* ---------------------------------- */
         /* Special case: substring length = 1 */
         /* ---------------------------------- */
-        if (sublen == 1 )
+        if (sublen == 1 && len1 > 0 && len2 > 0)
         {
-            scanlen = min ( len1, len2 );
+            scanlen = min( CUSE_MAX - i, min( len1, len2 ));
             firstequ = ARCH_DEP( mem_cmp_first_equ )( regs, addr1, r1, addr2, r2, scanlen);
 
 #if CUSE_DEBUG
@@ -4407,7 +4429,7 @@ DEF_INST( compare_until_substring_equal )
 
                 equlen = 1;
                 cc = 0;
-                continue;
+                break;
             }
         }  /* end Special case: substring length = 1 */
 
@@ -4468,10 +4490,10 @@ DEF_INST( compare_until_substring_equal )
         /* ----------------------------------------------------------------------- */
         /* Special case: no partial substring - scan for first possible substring  */
         /* ----------------------------------------------------------------------- */
-        scanlen = min( len1, len2 );
-        if (equlen == 0 && scanlen > sublen)
+        if (equlen == 0 && min( CUSE_MAX - i, min( len1, len2 )) > sublen)
         {
             int ss_len = 0;
+            scanlen = min( CUSE_MAX - i, min( len1, len2 ));
             firstequ = ARCH_DEP( mem_cmp_first_substr )( regs, addr1, r1, addr2, r2, scanlen, sublen, &ss_len);
 
 #if CUSE_DEBUG
@@ -4492,13 +4514,6 @@ DEF_INST( compare_until_substring_equal )
                 /* update bytes compared for cc=3 check */
                 i += scanlen;
 
-                /* save the start of possible substring addresses and remaining lengths */
-                eqaddr1 = addr1;
-                eqaddr2 = addr2;
-                remlen1 = len1;
-                remlen2 = len2;
-                equlen = 0;
-
                 cc = 2;
             }
             else
@@ -4506,8 +4521,8 @@ DEF_INST( compare_until_substring_equal )
                 /* found a start of possible substring byte */
 
                 /* save the start of possible substring addresses and remaining lengths */
-                eqaddr1 = addr1 + firstequ;
-                eqaddr2 = addr2 + firstequ;
+                eqaddr1 = (addr1 + firstequ) & ADDRESS_MAXWRAP( regs );
+                eqaddr2 = (addr2 + firstequ) & ADDRESS_MAXWRAP( regs );
                 remlen1 = len1 - firstequ;
                 remlen2 = len2 - firstequ;
                 equlen = ss_len;
@@ -4548,6 +4563,7 @@ DEF_INST( compare_until_substring_equal )
                 if (sublen == peeklen + equlen)
                 {
                     /* complete substring found */
+                    equlen += peeklen;
                     cc = 0;
                     break;
                 }
@@ -4623,9 +4639,6 @@ DEF_INST( compare_until_substring_equal )
                 /* update bytes compared for cc=3 check */
                 i += (lastneq +1);
 
-                eqaddr1 = addr1;
-                remlen1 = len1;
-
                 equlen = 0;
                 cc = 2;
                 continue;
@@ -4665,9 +4678,6 @@ DEF_INST( compare_until_substring_equal )
                 /* update bytes compared for cc=3 check */
                 i += (lastneq +1);
 
-                eqaddr2 = addr2;
-                remlen2 = len2;
-
                 equlen = 0;
                 cc = 2;
                 continue;
@@ -4698,21 +4708,8 @@ DEF_INST( compare_until_substring_equal )
         /* Test if bytes compare equal */
         if (byte1 == byte2)
         {
-            /* If this is the first equal byte, save the start of
-               substring addresses and remaining lengths */
-            if (equlen == 0)
-            {
-                eqaddr1 = addr1;
-                eqaddr2 = addr2;
-                remlen1 = len1;
-                remlen2 = len2;
-            }
-
-            /* Count the number of equal bytes */
             equlen++;
-
-            /* Set condition code 1 */
-            cc = 1;
+            cc = (equlen == sublen) ? 0 : 1;
         }
         else
         {
@@ -4737,6 +4734,8 @@ DEF_INST( compare_until_substring_equal )
             len2--;
         }
 
+        i++;
+
     } /* end for(i) */
 
 #if CUSE_DEBUG
@@ -4744,28 +4743,21 @@ DEF_INST( compare_until_substring_equal )
                         addr1, len1, addr2, len2, equlen, eqaddr1, remlen1, eqaddr2, remlen2, i, cc);
 #endif
 
-    /* Update the registers */
+    /* A match (including a short suffix) returns to the start of the run. */
     if (cc < 2 && equlen > 0)
     {
-        /* Update R1 and R2 to point to the equal substring */
-        SET_GR_A( r1, regs, eqaddr1 );
-        SET_GR_A( r2, regs, eqaddr2 );
-
-        /* Set R1+1 and R2+1 to length remaining in each
-           operand after the start of the substring */
-        SET_GR_A( r1+1, regs, remlen1 );
-        SET_GR_A( r2+1, regs, remlen2 );
+        addr1 = eqaddr1;
+        addr2 = eqaddr2;
+        len1 = remlen1;
+        len2 = remlen2;
     }
-    else
-    {
-        /* Update R1 and R2 to point to next bytes to compare */
-        SET_GR_A( r1, regs, addr1 );
-        SET_GR_A( r2, regs, addr2 );
 
-        /* Set R1+1 and R2+1 to remaining operand lengths */
+    SET_GR_A( r1, regs, addr1 );
+    SET_GR_A( r2, regs, addr2 );
+    if (!neglen1)
         SET_GR_A( r1+1, regs, len1 );
+    if (!neglen2)
         SET_GR_A( r2+1, regs, len2 );
-    }
 
     /* Set condition code */
     regs->psw.cc =  cc;
@@ -4951,10 +4943,8 @@ DEF_INST(convert_utf8_to_utf16)
     bool    wfc;                            /* WellFormednessChecking    */
     #endif
 
-    BYTE*   s2;                    // Source mainstor address (ie. addr2)
-    BYTE*   s2pg;                  // Source base page
-    BYTE*   d1;                    // Destination mainstor address (ie. addr1)
-    BYTE*   d1pg;                  // Destination base page
+    BYTE*   s2 = NULL;                    // Source mainstor address (ie. addr2)
+    BYTE*   d1 = NULL;                    // Destination mainstor address (ie. addr1)
     int     d1len;                 // Destination bytes written
 
     RRF_M(inst, regs, r1, r2, m3);
@@ -4977,19 +4967,8 @@ DEF_INST(convert_utf8_to_utf16)
     len1 = GR_A(r1+1, regs);
     len2 = GR_A(r2+1, regs);
 
-    if (len1 == 0 && len2 > 0)
-        cc = 1;
-
-    /* Get mainstor address to Source byte */
-    s2 = MADDRL( addr2, 1, r2, regs, ACCTYPE_READ, regs->psw.pkey );
-    s2pg = MAINSTOR_PAGEBASE ( s2 );
-
-    /* Get mainstor address to Destination byte */
-    d1 = MADDRL( addr1, 1, r1, regs, ACCTYPE_WRITE, regs->psw.pkey );
-    d1pg = MAINSTOR_PAGEBASE ( d1 );
-
-    /* Process operands from left to right */
-    for (i = 0; len1 > 0 && len2 > 0; i++)
+    /* Decode the source character before testing output capacity. */
+    for (i = 0; len2 > 0; i++)
     {
         /* If 4096 characters have been converted, exit with cc=3 */
         if (i >= 4096)
@@ -4997,6 +4976,9 @@ DEF_INST(convert_utf8_to_utf16)
             cc = 3;
             break;
         }
+
+        if (!s2)
+            s2 = MADDRL( addr2, 1, r2, regs, ACCTYPE_READ, regs->psw.pkey );
 
         /* Fetch a UTF-8 character (1 to 4 bytes) */
         /* first character is always on page */
@@ -5033,7 +5015,7 @@ DEF_INST(convert_utf8_to_utf16)
 
             /* Get the next byte */
             // does the utf8 character cross a page boundary
-            if (s2pg ==  MAINSTOR_PAGEBASE ( s2 + 1 ))
+            if (!CROSSPAGE( addr2, 1 ))
             {
                 utf[1] = *(s2 + 1);
             }
@@ -5069,7 +5051,7 @@ DEF_INST(convert_utf8_to_utf16)
 
             /* Get the next 2 bytes */
             // does the utf8 character cross a page boundary
-            if (s2pg ==  MAINSTOR_PAGEBASE ( s2 + 2 ))
+            if (!CROSSPAGE( addr2, 2 ))
             {
                 utf[1] = *(s2 + 1);
                 utf[2] = *(s2 + 2);
@@ -5093,7 +5075,7 @@ DEF_INST(convert_utf8_to_utf16)
               }
               if (0
                   || (utf[0] >= 0xe1 && utf[0] <= 0xec)
-                  || (utf[0] >= 0xee && utf[0] <  0xef)
+                  || (utf[0] >= 0xee && utf[0] <= 0xef)
               )
               {
                 if (0
@@ -5133,6 +5115,13 @@ DEF_INST(convert_utf8_to_utf16)
         }
         else if ((utf[0] & 0xF8) == 0xF0)
         {
+#if defined( FEATURE_030_ETF3_ENHANCEMENT_FACILITY )
+            if (wfc && utf[0] > 0xf4)
+            {
+                regs->psw.cc = 2;
+                return;
+            }
+#endif
             /* Exit if fewer than 4 bytes remain in source operand */
             n = 3;
             if (len2 <= n) break;
@@ -5142,7 +5131,7 @@ DEF_INST(convert_utf8_to_utf16)
 
             /* Get the next 3 bytes */
             // does the utf8 character cross a page boundary
-            if (s2pg ==  MAINSTOR_PAGEBASE ( s2 + 3 ))
+            if (!CROSSPAGE( addr2, 3 ))
             {
                 utf[1] = *(s2 + 1);
                 utf[2] = *(s2 + 2);
@@ -5200,23 +5189,25 @@ DEF_INST(convert_utf8_to_utf16)
             break;
         }
 
+        if (len1 < (pair ? 4 : 2))
+        {
+            cc = 1;
+            break;
+        }
+
+        if (!d1)
+            d1 = MADDRL( addr1, 1, r1, regs, ACCTYPE_WRITE, regs->psw.pkey );
+
         /* Store the result bytes in the destination operand */
         if (pair)
         {
-            /* Exit if fewer than 4 bytes remain in destination */
-            if (len1 < 4)
-            {
-                cc = 1;
-                break;
-            }
-
             /* Store Unicode surrogate pair in destination */
             // ARCH_DEP(vstore4) ( ((U32)unicode1 << 16) | (U32)unicode2,
             //             addr1, r1, regs );
 
             /* Write UTF16 pair */
             // does the utf16 pair character cross a page boundary
-            if (d1pg ==  MAINSTOR_PAGEBASE ( d1 + 3 ))
+            if (!CROSSPAGE( addr1, 3 ))
             {
                 /*make big endian*/
                 U32 upair = CSWAP32 ( ((U32)unicode1 << 16) | (U32)unicode2 );
@@ -5239,19 +5230,12 @@ DEF_INST(convert_utf8_to_utf16)
         }
         else
         {
-            /* Exit if fewer than 2 bytes remain in destination */
-            if (len1 < 2)
-            {
-                cc = 1;
-                break;
-            }
-
             /* Store Unicode character in destination */
             //ARCH_DEP(vstore2) ( unicode1, addr1, r1, regs );
 
             /* Write UTF16 character */
             // does the utf16 pair character cross a page boundary
-            if (d1pg ==  MAINSTOR_PAGEBASE ( d1 + 1 ))
+            if (!CROSSPAGE( addr1, 1 ))
             {
                 U16 uchar = CSWAP16 ( unicode1 );      /*make big endian*/
 
@@ -5280,23 +5264,9 @@ DEF_INST(convert_utf8_to_utf16)
         SET_GR_A(r2, regs,addr2);
         SET_GR_A(r2+1, regs,len2);
 
-        // Update mainstor addresses; source and destination
-        s2 += n + 1;
-        if (s2pg !=  MAINSTOR_PAGEBASE ( s2 ))
-        {
-            s2 = MADDRL( addr2, 1, r2, regs, ACCTYPE_READ, regs->psw.pkey );
-            s2pg = MAINSTOR_PAGEBASE ( s2 );
-        }
-
-        d1 += d1len;
-        if (d1pg !=  MAINSTOR_PAGEBASE ( d1 ))
-        {
-            d1 = MADDRL( addr1, 1, r1, regs, ACCTYPE_WRITE, regs->psw.pkey );
-            d1pg = MAINSTOR_PAGEBASE ( d1 );
-        }
-
-        if (len1 == 0 && len2 != 0)
-            cc = 1;
+        /* Defer translating a new page until its next actual access. */
+        s2 = (addr2 & PAGEFRAME_BYTEMASK) < n + 1 ? NULL : s2 + n + 1;
+        d1 = (addr1 & PAGEFRAME_BYTEMASK) < d1len ? NULL : d1 + d1len;
 
     } /* end for(i) */
 

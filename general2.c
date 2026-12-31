@@ -747,73 +747,6 @@ int     r1, r2;                         /* Values of R fields        */
 /*-------------------------------------------------------------------*/
 /* Table of Arithmetic Left Shift masks to isolate significant bits  */
 /*-------------------------------------------------------------------*/
-U32 ashift32_bits[64] =
-{
-    0x00000000,  //  0
-    0x40000000,  //  1
-    0x60000000,  //  2
-    0x70000000,  //  3
-    0x78000000,  //  4
-    0x7C000000,  //  5
-    0x7E000000,  //  6
-    0x7F000000,  //  7
-    0x7F800000,  //  8
-    0x7FC00000,  //  9
-    0x7FE00000,  // 10
-    0x7FF00000,  // 11
-    0x7FF80000,  // 12
-    0x7FFC0000,  // 13
-    0x7FFE0000,  // 14
-    0x7FFF0000,  // 15
-    0x7FFF8000,  // 16
-    0x7FFFC000,  // 17
-    0x7FFFE000,  // 18
-    0x7FFFF000,  // 19
-    0x7FFFF800,  // 20
-    0x7FFFFC00,  // 21
-    0x7FFFFE00,  // 22
-    0x7FFFFF00,  // 23
-    0x7FFFFF80,  // 24
-    0x7FFFFFC0,  // 25
-    0x7FFFFFE0,  // 26
-    0x7FFFFFF0,  // 27
-    0x7FFFFFF8,  // 28
-    0x7FFFFFFC,  // 29
-    0x7FFFFFFE,  // 30
-    0x7FFFFFFF,  // 31
-    0x7FFFFFFF,  // 32
-    0x7FFFFFFF,  // 33
-    0x7FFFFFFF,  // 34
-    0x7FFFFFFF,  // 35
-    0x7FFFFFFF,  // 36
-    0x7FFFFFFF,  // 37
-    0x7FFFFFFF,  // 38
-    0x7FFFFFFF,  // 39
-    0x7FFFFFFF,  // 40
-    0x7FFFFFFF,  // 41
-    0x7FFFFFFF,  // 42
-    0x7FFFFFFF,  // 43
-    0x7FFFFFFF,  // 44
-    0x7FFFFFFF,  // 45
-    0x7FFFFFFF,  // 46
-    0x7FFFFFFF,  // 47
-    0x7FFFFFFF,  // 48
-    0x7FFFFFFF,  // 49
-    0x7FFFFFFF,  // 50
-    0x7FFFFFFF,  // 51
-    0x7FFFFFFF,  // 52
-    0x7FFFFFFF,  // 53
-    0x7FFFFFFF,  // 54
-    0x7FFFFFFF,  // 55
-    0x7FFFFFFF,  // 56
-    0x7FFFFFFF,  // 57
-    0x7FFFFFFF,  // 58
-    0x7FFFFFFF,  // 59
-    0x7FFFFFFF,  // 60
-    0x7FFFFFFF,  // 61
-    0x7FFFFFFF,  // 62
-    0x7FFFFFFF,  // 63
-};
 U64 ashift64_bits[64] =
 {
     0x0000000000000000ULL,  //  0
@@ -981,45 +914,17 @@ DEF_INST(shift_left_single)
 int     r1, r3;                         /* Register numbers          */
 int     b2;                             /* effective address base    */
 VADR    effective_addr2;                /* effective address         */
-BYTE    shift_amt;                      /* Shift count               */
-U32     sign_bit;                       /* Sign bit of op1           */
-U32     numeric_bits;                   /* Numeric part of op1       */
-bool    overflow;                       /* true if overflow          */
 
     RS( inst, regs, r1, r3, b2, effective_addr2 );
 
-    /* Use rightmost six bits of operand address as shift count */
-    if ((shift_amt = effective_addr2 & 0x3F) != 0)
+    regs->psw.cc = shift_left_arithmetic_32( &regs->GR_L(r1),
+                                            regs->GR_L(r1), effective_addr2 & 0x3F );
+    if (regs->psw.cc == 3)
     {
-        /* Load the numeric and sign portions from the R1 register */
-        sign_bit     = regs->GR_L(r1) & 0x80000000;
-        numeric_bits = regs->GR_L(r1) & 0x7FFFFFFF;
-
-        /* Check for overflow */
-        overflow = (!sign_bit && (numeric_bits & ashift32_bits[ shift_amt ])) ||
-                   ( sign_bit && (numeric_bits & ashift32_bits[ shift_amt ])
-                                              != ashift32_bits[ shift_amt ]);
-        /* Do the shift */
-        numeric_bits <<= shift_amt;
-        numeric_bits &= 0x7FFFFFFF;
-
-        /* Load the updated value into the R1 register */
-        regs->GR_L(r1) = sign_bit | numeric_bits;
-
-        /* Condition code 3 and program check if overflow occurred */
-        if (overflow)
-        {
-            regs->psw.cc = 3;
-            if (FOMASK( &regs->psw ))
-                regs->program_interrupt( regs, PGM_FIXED_POINT_OVERFLOW_EXCEPTION );
-            return;
-        }
+        if (FOMASK( &regs->psw ))
+            regs->program_interrupt( regs, PGM_FIXED_POINT_OVERFLOW_EXCEPTION );
+        return;
     }
-
-    /* Set the condition code */
-    regs->psw.cc = (S32)regs->GR_L(r1) > 0 ? 2
-                 : (S32)regs->GR_L(r1) < 0 ? 1
-                 :                           0;
 
     /* Check for PER 1 GRA event */
     PER_GRA_CHECK( regs, PER_GRA_MASK( r1 ));
@@ -2491,10 +2396,8 @@ DEF_INST(convert_utf8_to_utf32)
 
     int xlated;                    /* characters translated          */
 
-    BYTE*   s1;                    // Source mainstor addresses
-    BYTE*   s1pg;                  // Source base page
-    BYTE*   d1;                    // Destination mainstor addresses
-    BYTE*   d1pg;                  // Destination base page
+    BYTE*   s1 = NULL;                    // Source mainstor addresses
+    BYTE*   d1 = NULL;                    // Destination mainstor addresses
 
     RRF_M(inst, regs, r1, r2, m3);
     PER_ZEROADDR_LCHECK2( regs, r1, r1+1, r2, r2+1 );
@@ -2512,14 +2415,6 @@ DEF_INST(convert_utf8_to_utf32)
         wfc = false;
 #endif
 
-    /* Get mainstor address to Source byte */
-    s1 = MADDRL( srce, 1, r2, regs, ACCTYPE_READ, regs->psw.pkey );
-    s1pg = MAINSTOR_PAGEBASE ( s1 );
-
-    /* Get mainstor address to Destination byte */
-    d1 = MADDRL( dest, 1, r1, regs, ACCTYPE_WRITE, regs->psw.pkey );
-    d1pg = MAINSTOR_PAGEBASE ( d1 );
-
     /* Every valid utf-32 starts with 0x00 */
     utf32[0] = 0x00;
 
@@ -2527,17 +2422,14 @@ DEF_INST(convert_utf8_to_utf32)
     xlated = 0;
     while(xlated < 4096)
     {
-        /* Check end of source or destination */
-        if(srcelen < 1)
+        if (srcelen < 1)
         {
             regs->psw.cc = 0;
             return;
         }
-        if(destlen < 4)
-        {
-            regs->psw.cc = 1;
-        return;
-        }
+
+        if (!s1)
+            s1 = MADDRL( srce, 1, r2, regs, ACCTYPE_READ, regs->psw.pkey );
 
         /* Fetch a UTF-8 character (1 to 4 bytes) */
         /* first character is always on page */
@@ -2576,7 +2468,7 @@ DEF_INST(convert_utf8_to_utf32)
 
             /* Get the next byte */
             // does the utf8 character cross a page boundary
-            if (s1pg ==  MAINSTOR_PAGEBASE ( s1 + 1 ))
+            if (!CROSSPAGE( srce, 1 ))
             {
                 utf8[1] = *(s1 + 1);
             }
@@ -2615,7 +2507,7 @@ DEF_INST(convert_utf8_to_utf32)
 
             /* Get the next 2 bytes */
             // does the utf8 character cross a page boundary
-            if (s1pg ==  MAINSTOR_PAGEBASE ( s1 + 2 ))
+            if (!CROSSPAGE( srce, 2 ))
             {
                 utf8[1] = *(s1 + 1);
                 utf8[2] = *(s1 + 2);
@@ -2686,7 +2578,7 @@ DEF_INST(convert_utf8_to_utf32)
 
             /* Get the next 3 bytes */
             // does the utf8 character cross a page boundary
-            if (s1pg ==  MAINSTOR_PAGEBASE ( s1 + 3 ))
+            if (!CROSSPAGE( srce, 3 ))
             {
                 utf8[1] = *(s1 + 1);
                 utf8[2] = *(s1 + 2);
@@ -2768,9 +2660,17 @@ DEF_INST(convert_utf8_to_utf32)
             return;
         }
 
-        /* Write UTF32 charater */
-        // does the utf32 character cross a page boundary
-        if (d1pg ==  MAINSTOR_PAGEBASE ( d1 + 3 ))
+        /* Source validation precedes the output-capacity check. */
+        if (destlen < 4)
+        {
+            regs->psw.cc = 1;
+            return;
+        }
+
+        if (!d1)
+            d1 = MADDRL( dest, 1, r1, regs, ACCTYPE_WRITE, regs->psw.pkey );
+
+        if (!CROSSPAGE( dest, 3 ))
         {
             *(d1 +0) = utf32[0];
             *(d1 +1) = utf32[1];
@@ -2790,21 +2690,9 @@ DEF_INST(convert_utf8_to_utf32)
 
         xlated += read;
 
-        // Update mainstor addresses; source and destination
-        s1 += read;
-        if (s1pg !=  MAINSTOR_PAGEBASE ( s1 ))
-        {
-            s1 = MADDRL( srce, 1, r2, regs, ACCTYPE_READ, regs->psw.pkey );
-            s1pg = MAINSTOR_PAGEBASE ( s1 );
-        }
-
-        d1 += 4;
-        if (d1pg !=  MAINSTOR_PAGEBASE ( d1 ))
-        {
-            d1 = MADDRL( dest, 1, r1, regs, ACCTYPE_WRITE, regs->psw.pkey );
-            d1pg = MAINSTOR_PAGEBASE ( d1 );
-        }
-
+        /* Defer translating a new page until its next actual access. */
+        s1 = (srce & PAGEFRAME_BYTEMASK) < read ? NULL : s1 + read;
+        d1 = (dest & PAGEFRAME_BYTEMASK) < 4 ? NULL : d1 + 4;
     }
 
     /* CPU determined number of characters reached */
@@ -2826,7 +2714,6 @@ DEF_INST(convert_utf16_to_utf32)
     GREG srcelen;                  /* Source length                  */
     BYTE utf16[4];                 /* utf16 character(s)             */
     BYTE utf32[4];                 /* utf328 character(s)            */
-    BYTE uvwxy;                    /* Work value                     */
 #if defined( FEATURE_030_ETF3_ENHANCEMENT_FACILITY )
     bool wfc;                      /* Well-Formedness-Checking (W)   */
 #endif
@@ -2888,7 +2775,7 @@ DEF_INST(convert_utf16_to_utf32)
             }
 
             /* Fetch another 2 bytes */
-            ARCH_DEP(vfetchc)(&utf16[2], 1, srce, r2, regs);
+            ARCH_DEP(vfetchc)(&utf16[2], 1, srce + 2, r2, regs);
 
 #if defined( FEATURE_030_ETF3_ENHANCEMENT_FACILITY )
             /* WellFormednessChecking */
@@ -2901,13 +2788,13 @@ DEF_INST(convert_utf16_to_utf32)
                 }
             }
 #endif
-            /* xlate range d800-dbff */
-            /* 110110ab cdefghij 110111kl mnopqrst -> 00000000 000uvwxy efghijkl mnopqrst */
-            /* 000uvwxy = 0000abcde + 1 */
-            uvwxy = (((utf16[0] & 0x03) << 2) | (utf16[1] >> 6)) + 1;
-            utf32[1] = uvwxy;
-            utf32[2] = (utf16[1] << 2) | (utf16[2] & 0x03);
-            utf32[3] = utf16[3];
+            /* Each surrogate contributes its low ten bits. */
+            const U32 high = ((utf16[0] & 0x03) << 8) | utf16[1];
+            const U32 low = ((utf16[2] & 0x03) << 8) | utf16[3];
+            const U32 scalar = 0x10000 + (high << 10) + low;
+            utf32[1] = scalar >> 16;
+            utf32[2] = scalar >> 8;
+            utf32[3] = scalar;
             read = 4;
         }
 
@@ -2953,7 +2840,6 @@ DEF_INST(convert_utf32_to_utf8)
 
     /* Initialize number of translated charachters */
     xlated = 0;
-    write = 0;
     while(xlated < 4096)
     {
         /* Check end of source or destination */
@@ -2962,12 +2848,6 @@ DEF_INST(convert_utf32_to_utf8)
             regs->psw.cc = 0;
             return;
         }
-        if(destlen < 1)
-        {
-            regs->psw.cc = 1;
-            return;
-        }
-
         /* Get 4 bytes */
         ARCH_DEP(vfetchc)(utf32, 3, srce, r2, regs);
 
@@ -2978,40 +2858,20 @@ DEF_INST(convert_utf32_to_utf8)
         }
         else if(utf32[1] == 0x00)
         {
-            if(utf32[2] == 0x00)
+            if (utf32[2] == 0x00 && utf32[3] <= 0x7f)
             {
-                if(utf32[3] <= 0x7f)
-                {
-                    /* xlate range 00000000-0000007f */
-                    /* 00000000 00000000 00000000 0jklmnop -> 0jklmnop */
-                    utf8[0] = utf32[3];
-                    write = 1;
-                }
+                utf8[0] = utf32[3];
+                write = 1;
             }
-            else if(utf32[2] <= 0x07)
+            else if (utf32[2] <= 0x07)
             {
-                /* Check destination length */
-                if(destlen < 2)
-                {
-                    regs->psw.cc = 1;
-                    return;
-                }
-
-                /* xlate range 00000080-000007ff */
-                /* 00000000 00000000 00000fgh ijklmnop -> 110fghij 10klmnop */
-                utf8[0] = 0xc0 | (utf32[2] << 2) | (utf32[2] >> 6);
-                utf8[1] = 0x80 | (utf32[2] & 0x3f);
+                /* Encode the scalar range U+0080 through U+07FF. */
+                utf8[0] = 0xc0 | (utf32[2] << 2) | (utf32[3] >> 6);
+                utf8[1] = 0x80 | (utf32[3] & 0x3f);
                 write = 2;
             }
-            else if(utf32[2] <= 0xd7 || utf32[2] > 0xdc)
+            else if (utf32[2] <= 0xd7 || utf32[2] >= 0xdc)
             {
-                /* Check destination length */
-                if(destlen < 3)
-                {
-                    regs->psw.cc = 1;
-                    return;
-                }
-
                 /* xlate range 00000800-0000d7ff and 0000dc00-0000ffff */
                 /* 00000000 00000000 abcdefgh ijklnmop -> 1110abcd 10efghij 10klmnop */
                 utf8[0] = 0xe0 | (utf32[2] >> 4);
@@ -3027,13 +2887,6 @@ DEF_INST(convert_utf32_to_utf8)
         }
         else if(utf32[1] >= 0x01 && utf32[1] <= 0x10)
         {
-            /* Check destination length */
-            if(destlen < 4)
-            {
-                regs->psw.cc = 1;
-                return;
-            }
-
             /* xlate range 00010000-0010ffff */
             /* 00000000 000uvwxy efghijkl mnopqrst -> 11110uvw 10xyefgh 10ijklmn 10opqrst */
             utf8[0] = 0xf0 | (utf32[1] >> 2);
@@ -3045,6 +2898,12 @@ DEF_INST(convert_utf32_to_utf8)
         else
         {
             regs->psw.cc = 2;
+            return;
+        }
+
+        if (destlen < write)
+        {
+            regs->psw.cc = 1;
             return;
         }
 
@@ -3099,12 +2958,6 @@ DEF_INST(convert_utf32_to_utf16)
             regs->psw.cc = 0;
             return;
         }
-        if(destlen < 2)
-        {
-            regs->psw.cc = 1;
-            return;
-        }
-
         /* Get 4 bytes */
         ARCH_DEP(vfetchc)(utf32, 3, srce, r2, regs);
 
@@ -3123,13 +2976,6 @@ DEF_INST(convert_utf32_to_utf16)
         }
         else if(utf32[1] >= 0x01 && utf32[1] <= 0x10)
         {
-            /* Check end of destination */
-            if(destlen < 4)
-            {
-                regs->psw.cc = 1;
-                return;
-            }
-
             /* xlate range 00010000-0010ffff */
             /* 00000000 000uvwxy efghijkl mnopqrst -> 110110ab cdefghij 110111kl mnopqrst */
             /* 000zabcd = 000uvwxy - 1 */
@@ -3143,6 +2989,12 @@ DEF_INST(convert_utf32_to_utf16)
         else
         {
             regs->psw.cc = 2;
+            return;
+        }
+
+        if (destlen < write)
+        {
+            regs->psw.cc = 1;
             return;
         }
 
@@ -3202,22 +3054,8 @@ DEF_INST( search_string_unicode )
 #define SRSTU_MAX   _4K     /* (Sheesh! 256 bytes is WAY too small!) */
 
     /* Search up to CPU-determined bytes or until end of operand */
-    for (i=0; i < SRSTU_MAX; i++)
+    for (i=0; i < SRSTU_MAX && addr2 != addr1; i++)
     {
-        /* If operand end address has been reached, return condition
-           code 2 and leave the R1 and R2 registers unchanged
-        */
-        /* NOTE: "When the address in general register R1 is less than
-           the address in general register R2, condition code 2 can be
-           set only if the operand wraps around from the top of storage
-           to location 0."  Thus the below == comparison is correct.
-        */
-        if (addr2 == addr1)
-        {
-            regs->psw.cc = 2;
-            return;
-        }
-
         /* Fetch 2 bytes from the operand */
         sbyte = ARCH_DEP( vfetch2 )( addr2, r2, regs );
 
@@ -3235,6 +3073,13 @@ DEF_INST( search_string_unicode )
         addr2 &= ADDRESS_MAXWRAP( regs );
 
     } /* end for(i) */
+
+    /* The exclusive end can be reached on the final permitted comparison. */
+    if (addr2 == addr1)
+    {
+        regs->psw.cc = 2;
+        return;
+    }
 
     /* Set R2 to point to next character of operand */
     SET_GR_A( r2, regs, addr2 );
@@ -3438,7 +3283,9 @@ DEF_INST( translate_and_test_xxx_extended )
     /* Fast exit path */
     if (buf_len == 0)
     {
-        regs->psw.cc =  0;
+        if (r2 != r1 && r2 != (r1 + 1))
+            SET_GR_A( r2, regs, 0 );
+        regs->psw.cc = 0;
         return;
     }
 
