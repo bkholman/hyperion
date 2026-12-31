@@ -542,17 +542,6 @@ BYTE            skey1, skey2;           /* Storage keys of first and
                 | (ioparm.sbicount[2] << 8)
                 | ioparm.sbicount[3];
 
-    /* Locate the device block */
-    dev = find_device_by_devnum (0,devnum);
-
-    /* Set return code 2 and cond code 1 if device does not exist
-       or does not support the synchronous I/O call */
-    if (dev == NULL || dev->devtype != 0x3370)
-    {
-        regs->GR_L(15) = 2;
-        return 1;
-    }
-
     /* Program check if protect key bits 4-7 are not zero
        or if I/O request type is not read or write */
     if ((ioparm.akey & 0x0F)
@@ -591,6 +580,14 @@ BYTE            skey1, skey2;           /* Storage keys of first and
     {
         regs->GR_L(15) = 11;
         return 2;
+    }
+
+    /* Distinguish an unattached unit from an unsupported DASD. */
+    dev = find_device_by_devnum (0,devnum);
+    if (dev == NULL || dev->devtype != 0x3370)
+    {
+        regs->GR_L(15) = dev == NULL ? 1 : 2;
+        return 1;
     }
 
     OBTAIN_DEVLOCK( dev );
@@ -933,7 +930,6 @@ BYTE            chanstat = 0;           /* Subchannel status         */
 void ARCH_DEP(extid_call) (int r1, int r2, REGS *regs)
 {
 int        i;                           /* Array subscript           */
-int        ver, rel;                    /* Version and release number*/
 int        tzdiff;                      /* Time zone differential    */
 U32        idaddr;                      /* Address of storage operand*/
 U32        idlen;                       /* Length of storage operand */
@@ -973,8 +969,7 @@ BYTE       c;                           /* Character work area       */
     buf[9] = 0x00;
 
     /* Byte 10 contains the system product version number */
-    sscanf (QSTR(VERSION), "%d.%d", &ver, &rel);
-    buf[10] = ver & 0xff;
+    buf[10] = VERS_MAJ & 0xff;
 
     /* Byte 11 contains version number from STIDP */
     buf[11] = regs->cpuversion;
@@ -1010,8 +1005,8 @@ BYTE       c;                           /* Character work area       */
     STORE_FW(buf+32,tzdiff);
 
     /* Bytes 36-39 contain version, level, and service level */
-    buf[36] = ver & 0xff;
-    buf[37] = rel & 0xff;
+    buf[36] = VERS_MAJ & 0xff;
+    buf[37] = VERS_INT & 0xff;
     buf[38] = 0x00;
     buf[39] = 0x00;
 
