@@ -1467,9 +1467,9 @@ static void ARCH_DEP(km_dea)(int r1, int r2, REGS *regs)
 #endif /* #ifdef OPTION_KM_DEBUG */
 
     /* Update the registers */
-    SET_GR_A(r1, regs, GR_A(r1, regs) + 8);
+    SET_GR_A(r1, regs, (GR_A(r1, regs) + 8) & ADDRESS_MAXWRAP(regs));
     if(likely(r1_is_not_r2))
-      SET_GR_A(r2, regs, GR_A(r2, regs) + 8);
+      SET_GR_A(r2, regs, (GR_A(r2, regs) + 8) & ADDRESS_MAXWRAP(regs));
     SET_GR_A(r2 + 1, regs, GR_A(r2 + 1, regs) - 8);
 
 #ifdef OPTION_KM_DEBUG
@@ -1578,9 +1578,9 @@ static void ARCH_DEP(km_aes)(int r1, int r2, REGS *regs)
 #endif /* #ifdef OPTION_KM_DEBUG */
 
     /* Update the registers */
-    SET_GR_A(r1, regs, GR_A(r1, regs) + 16);
+    SET_GR_A(r1, regs, (GR_A(r1, regs) + 16) & ADDRESS_MAXWRAP(regs));
     if(likely(r1_is_not_r2))
-      SET_GR_A(r2, regs, GR_A(r2, regs) + 16);
+      SET_GR_A(r2, regs, (GR_A(r2, regs) + 16) & ADDRESS_MAXWRAP(regs));
     SET_GR_A(r2 + 1, regs, GR_A(r2 + 1, regs) - 16);
 
 #ifdef OPTION_KM_DEBUG
@@ -1704,9 +1704,9 @@ static void ARCH_DEP(km_xts_aes)(int r1, int r2, REGS *regs)
 #endif /* #ifdef OPTION_KM_DEBUG */
 
     /* Update the registers */
-    SET_GR_A(r1, regs, GR_A(r1, regs) + 16);
+    SET_GR_A(r1, regs, (GR_A(r1, regs) + 16) & ADDRESS_MAXWRAP(regs));
     if(likely(r1_is_not_r2))
-      SET_GR_A(r2, regs, GR_A(r2, regs) + 16);
+      SET_GR_A(r2, regs, (GR_A(r2, regs) + 16) & ADDRESS_MAXWRAP(regs));
     SET_GR_A(r2 + 1, regs, GR_A(r2 + 1, regs) - 16);
 
 #ifdef OPTION_KM_DEBUG
@@ -2766,7 +2766,7 @@ static void ARCH_DEP(kmctr_aes)(int r1, int r2, int r3, REGS *regs)
   /* Try to process the CPU-determined amount of data */
   r1_is_not_r2 = r1 != r2;
   r1_is_not_r3 = r1 != r3;
-  r2_is_not_r3 = r1 != r2;
+  r2_is_not_r3 = r2 != r3;
   for(crypted = 0; crypted < PROCESS_MAX; crypted += 16)
   {
     /* Fetch a block of data and counter-value */
@@ -3041,7 +3041,7 @@ static void ARCH_DEP(kmf_aes)(int r1, int r2, REGS *regs)
   lcfb = GR0_lcfb(regs);
 
   /* Check special conditions */
-  if(unlikely(GR_A(r2 + 1, regs) % lcfb || !lcfb || lcfb > 16))
+  if(unlikely(!lcfb || lcfb > 16 || GR_A(r2 + 1, regs) % lcfb))
     ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
 
   /* Return with cc 0 on zero length */
@@ -3466,10 +3466,6 @@ static void ARCH_DEP(pcc_cmac_dea)(REGS *regs)
   int tfc;
   int wrap;
 
-  /* Check special conditions */
-  if(unlikely(GR0_m(regs)))
-    ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
-
   /* Initialize values */
   tfc = GR0_tfc(regs);
   wrap = GR0_wrap(regs);
@@ -3677,10 +3673,6 @@ static void ARCH_DEP(pcc_cmac_aes)(REGS *regs)
   int tfc;
   int wrap;
 
-  /* Check special conditions */
-  if(unlikely(GR0_m(regs)))
-    ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
-
   /* Initialize values */
   tfc = GR0_tfc(regs);
   wrap = GR0_wrap(regs);
@@ -3802,15 +3794,13 @@ static void ARCH_DEP(pcc_xts_aes)(REGS *regs)
   BYTE mask[8] = { 0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 };
   BYTE parameter_block[128];
   int parameter_blocklen;
+  int zero_bsn;
+  VADR xtsaddr;
   int tfc;
   BYTE *tweak;
   int wrap;
   BYTE *xts;
   BYTE zero[16] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-
-  /* Check special conditions */
-  if(unlikely(GR0_m(regs)))
-    ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
 
   /* Initialize values */
   tfc = GR0_tfc(regs);
@@ -3820,8 +3810,9 @@ static void ARCH_DEP(pcc_xts_aes)(REGS *regs)
   if(wrap)
     parameter_blocklen += 32;
 
-  /* Test writeability XTS parameter */
-  ARCH_DEP(validate_operand)((GR_A(1, regs) + parameter_blocklen - 16) & ADDRESS_MAXWRAP(regs), 1, 31, ACCTYPE_WRITE, regs);
+  /* The XTS output is the last 16 bytes of the parameter block. */
+  xtsaddr = (GR_A(1, regs) + parameter_blocklen - 16) & ADDRESS_MAXWRAP(regs);
+  ARCH_DEP(validate_operand)(xtsaddr, 1, 15, ACCTYPE_WRITE, regs);
 
   /* Fetch the parameter block */
   ARCH_DEP(vfetchc)(parameter_block, parameter_blocklen - 1, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
@@ -3829,6 +3820,11 @@ static void ARCH_DEP(pcc_xts_aes)(REGS *regs)
   bsn = &parameter_block[parameter_blocklen - 48];
   ibi = &parameter_block[parameter_blocklen - 32];
   xts = &parameter_block[parameter_blocklen - 16];
+  zero_bsn = !memcmp(bsn, zero, 16);
+
+  /* A nonzero block sequence also writes the intermediate bit index. */
+  if(!zero_bsn)
+    ARCH_DEP(validate_operand)((xtsaddr - 16) & ADDRESS_MAXWRAP(regs), 1, 15, ACCTYPE_WRITE, regs);
 
 #ifdef OPTION_PCC_DEBUG
   LOGBYTE("k     :", parameter_block, keylen);
@@ -3857,11 +3853,11 @@ static void ARCH_DEP(pcc_xts_aes)(REGS *regs)
   rijndael_encrypt(&context, tweak, tweak);
 
   /* Check block sequential number (j) == 0 */
-  if(!memcmp(bsn, zero, 16))
+  if(zero_bsn)
   {
-    zeromem(ibi, 15);
-    ibi[15] = 128;
-    memcpy(xts, tweak, 16);
+    ARCH_DEP(vstorec)(tweak, 15, xtsaddr, 1, regs);
+    regs->psw.cc = 0;
+    return;
   }
   else
   {
@@ -3898,7 +3894,7 @@ static void ARCH_DEP(pcc_xts_aes)(REGS *regs)
 #endif /* #ifdef OPTION_PCC_DEBUG */
 
   /* Store Intermediate Bit Index and XTS */
-  ARCH_DEP(vstorec)(ibi, 31, (GR_A(1, regs) + parameter_blocklen - 32) & ADDRESS_MAXWRAP(regs), 1, regs);
+  ARCH_DEP(vstorec)(ibi, 31, (xtsaddr - 16) & ADDRESS_MAXWRAP(regs), 1, regs);
 
   /* Normal completion */
   regs->psw.cc = 0;
@@ -4887,6 +4883,9 @@ DEF_INST(dyn_perform_cryptographic_computation)
     ARCH_DEP(program_interrupt)(regs, PGM_OPERATION_EXCEPTION);
   else if (msa > 4) msa = 4;
 
+  if(unlikely(GR0_m(regs)))
+    ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
+
 #ifdef OPTION_PCC_DEBUG
   WRMSG(HHC90100, "D", "PCC: perform cryptographic computation");
   WRMSG(HHC90104, "D", 0, regs->GR(0));
@@ -5024,214 +5023,230 @@ DEF_INST(dyn_perform_cryptographic_key_management_operation)
 #endif /* defined( FEATURE_076_MSA_EXTENSION_FACILITY_3 ) */
 
 #if defined( FEATURE_057_MSA_EXTENSION_FACILITY_5 )
+/* SHA-512 Hash_DRBG state in the architectural 240-byte parameter block. */
+#define PRNO_DRNG_STATE_BYTES 111
+#define PRNO_DRNG_SEED_LIMIT  512
+#define PRNO_DRNG_BLOCK_LIMIT 1024
+
+typedef struct
+{
+  BYTE reserved[4];
+  FWORD reseed_counter;
+  DBLWRD stream_bytes;
+  BYTE reserved_v;
+  BYTE value[PRNO_DRNG_STATE_BYTES];
+  BYTE reserved_c;
+  BYTE constant[PRNO_DRNG_STATE_BYTES];
+} ARCH_DEP(PRNO_DRNG_PB);
+
+/* Add a big-endian integer to an 888-bit state, discarding overflow. */
+static void ARCH_DEP(prno_drng_add)(BYTE value[PRNO_DRNG_STATE_BYTES],
+                                   const BYTE *addend, size_t length)
+{
+  unsigned int carry = 0;
+  size_t i = PRNO_DRNG_STATE_BYTES;
+
+  while(i != 0)
+  {
+    --i;
+    carry += value[i];
+    if(length != 0)
+      carry += addend[--length];
+    value[i] = (BYTE)carry;
+    carry >>= 8;
+  }
+}
+
+/* Hash_df: concatenate two SHA-512 digests and take the leftmost 888 bits. */
+static void ARCH_DEP(prno_drng_derive)(BYTE output[PRNO_DRNG_STATE_BYTES],
+                                      const BYTE *seed, size_t seed_length,
+                                      const BYTE *value, BYTE domain)
+{
+  BYTE prefix[5];
+  BYTE digests[2][SHA512_DIGEST_LENGTH];
+  SHA2_CTX hash;
+  size_t i;
+
+  STORE_FW(prefix + 1, PRNO_DRNG_STATE_BYTES * 8);
+  for(i = 0; i < 2; ++i)
+  {
+    prefix[0] = (BYTE)(i + 1);
+    SHA512Init(&hash);
+    SHA512Update(&hash, prefix, sizeof(prefix));
+    if(value)
+    {
+      SHA512Update(&hash, &domain, 1);
+      SHA512Update(&hash, value, PRNO_DRNG_STATE_BYTES);
+    }
+    if(seed_length)
+      SHA512Update(&hash, seed, seed_length);
+    SHA512Final(digests[i], &hash);
+  }
+  memcpy(output, digests, PRNO_DRNG_STATE_BYTES);
+}
+
+static void ARCH_DEP(prno_drng_seed)(REGS *regs, int r2)
+{
+  ARCH_DEP(PRNO_DRNG_PB) state;
+  BYTE seed[PRNO_DRNG_SEED_LIMIT];
+  U64 length = GR_A(r2 + 1, regs);
+  U32 reseed_counter;
+  size_t copied = 0;
+  VADR pbaddr = GR_A(1, regs) & ADDRESS_MAXWRAP(regs);
+
+  if(unlikely(length > sizeof(seed)))
+    ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
+
+  if(length)
+    PER_ZEROADDR_CHECK(regs, r2);
+
+  ARCH_DEP(vfetchc)(&state, sizeof(state) - 1, pbaddr, 1, regs);
+  FETCH_FW(reseed_counter, state.reseed_counter);
+  while(copied < length)
+  {
+    size_t chunk = min(256, length - copied);
+    VADR addr = (GR_A(r2, regs) + copied) & ADDRESS_MAXWRAP(regs);
+    ARCH_DEP(vfetchc)(seed + copied, chunk - 1, addr, r2, regs);
+    copied += chunk;
+  }
+
+  ARCH_DEP(prno_drng_derive)(state.value, seed, (size_t)length,
+                            reseed_counter ? state.value : NULL, 0x01);
+  ARCH_DEP(prno_drng_derive)(state.constant, NULL, 0, state.value, 0x00);
+  if(!reseed_counter)
+    STORE_DW(state.stream_bytes, 0);
+  STORE_FW(state.reseed_counter, 1);
+  state.reserved_v = 0;
+  state.reserved_c = 0;
+  ARCH_DEP(vstorec)(&state, sizeof(state) - 1, pbaddr, 1, regs);
+  regs->psw.cc = 0;
+}
+
+static void ARCH_DEP(prno_drng_generate)(REGS *regs, int r1)
+{
+  ARCH_DEP(PRNO_DRNG_PB) state;
+  BYTE digest[SHA512_DIGEST_LENGTH];
+  U64 length = GR_A(r1 + 1, regs);
+  U64 stream_bytes;
+  U32 reseed_counter;
+  VADR pbaddr = GR_A(1, regs) & ADDRESS_MAXWRAP(regs);
+  size_t state_offset = offsetof(ARCH_DEP(PRNO_DRNG_PB), reseed_counter);
+  VADR state_addr = (pbaddr + state_offset) & ADDRESS_MAXWRAP(regs);
+  VADR stream_addr = (pbaddr + offsetof(ARCH_DEP(PRNO_DRNG_PB), stream_bytes)) & ADDRESS_MAXWRAP(regs);
+  size_t updated_state_len = offsetof(ARCH_DEP(PRNO_DRNG_PB), reserved_c) - state_offset;
+  unsigned int blocks = 0;
+  SHA2_CTX hash;
+
+  if(length)
+    PER_ZEROADDR_CHECK(regs, r1);
+
+  ARCH_DEP(vfetchc)(&state, sizeof(state) - 1, pbaddr, 1, regs);
+  FETCH_FW(reseed_counter, state.reseed_counter);
+  if(unlikely(!reseed_counter))
+  {
+    regs->dxc = 0; /* General-operand data exception. */
+    ARCH_DEP(program_interrupt)(regs, PGM_DATA_EXCEPTION);
+  }
+  FETCH_DW(stream_bytes, state.stream_bytes);
+
+  /* Check the writable state before storing any generated bytes. */
+  ARCH_DEP(validate_operand)(state_addr, 1, updated_state_len - 1, ACCTYPE_WRITE, regs);
+  while(length && blocks < PRNO_DRNG_BLOCK_LIMIT)
+  {
+    /* Work right to left so the remaining length is sufficient to resume. */
+    U64 index = (length - 1) / sizeof(digest);
+    U64 offset = index * sizeof(digest);
+    VADR addr = (GR_A(r1, regs) + offset) & ADDRESS_MAXWRAP(regs);
+    size_t chunk = (size_t)(length - offset);
+    BYTE input[PRNO_DRNG_STATE_BYTES];
+    DBLWRD block_number;
+
+    memcpy(input, state.value, sizeof(input));
+    STORE_DW(block_number, index);
+    ARCH_DEP(prno_drng_add)(input, block_number, sizeof(block_number));
+    SHA512Init(&hash);
+    SHA512Update(&hash, input, sizeof(input));
+    SHA512Final(digest, &hash);
+    ARCH_DEP(vstorec)(digest, chunk - 1, addr, r1, regs);
+
+    stream_bytes += chunk;
+    ARCH_DEP(vstore8)(stream_bytes, stream_addr, 1, regs);
+    length = offset;
+    SET_GR_A(r1 + 1, regs, length);
+    ++blocks;
+  }
+
+  if(length)
+  {
+    regs->psw.cc = 3;
+    return;
+  }
+
+  {
+    const BYTE domain = 0x03;
+    SHA512Init(&hash);
+    SHA512Update(&hash, &domain, 1);
+    SHA512Update(&hash, state.value, sizeof(state.value));
+    SHA512Final(digest, &hash);
+  }
+  ARCH_DEP(prno_drng_add)(state.value, digest, sizeof(digest));
+  ARCH_DEP(prno_drng_add)(state.value, state.constant, sizeof(state.constant));
+  ARCH_DEP(prno_drng_add)(state.value, state.reseed_counter, sizeof(state.reseed_counter));
+
+  STORE_FW(state.reseed_counter, reseed_counter + 1);
+  STORE_DW(state.stream_bytes, stream_bytes);
+  state.reserved_v = 0;
+  ARCH_DEP(vstorec)((const BYTE*)&state + state_offset, updated_state_len - 1, state_addr, 1, regs);
+  regs->psw.cc = 0;
+}
+
 /*----------------------------------------------------------------------------*/
 /* B93C PRNO - Perform random number operation                          [RRE] */
 /*----------------------------------------------------------------------------*/
 DEF_INST(dyn_perform_random_number_operation)
 {
-  int fc;
-  int modifier_bit;
   int msa;
-#ifdef OPTION_PRNO_DEBUG
-  uint n;
-#endif
   U64 randbytes;
   U64 randnum;
   U64 randaddr;
-  BYTE entropy_input[512];
 #define         RAND_CHUNK_SIZE     256
-  BYTE randbuf[ RAND_CHUNK_SIZE ] = {0};
-  struct DRNG_parmblock {
-    BYTE rsvd1[4];
-    U32  rc;
-    U64  sb;
-    BYTE rsvd2[1];
-    BYTE V[111];
-    BYTE rsvd3[1];
-    BYTE C[111];};
-  union DRNG {
-    struct DRNG_parmblock drng;
-    BYTE drng_parmblock[240];};
-  union DRNG DRNG;
-  BYTE query_bits[16] = { 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00 };
+  BYTE randbuf[RAND_CHUNK_SIZE] = {0};
+  static const BYTE query_bits[16] = { 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00 };
   int r1;
   int r2;
-  /* TRNG Query Raw to Conditioned Ratio -- hardcoded for now */
-  BYTE trng_query_bits[8] = { 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x20 };
-  /* FIPS-140 known answer test data -- hardcoded for now */
-  BYTE entropy[64] =              { 0x32, 0x95, 0x11, 0x7f, 0x02, 0x37, 0x12, 0x70, 0x10, 0x5a, 0x37, 0x83, 0xcf, 0xe0, 0xbf, 0x5a,
-                                    0xc1, 0x40, 0x8e, 0x6c, 0xea, 0xc5, 0xae, 0xeb, 0xd6, 0xd8, 0x14, 0xbc, 0x82, 0x7d, 0xc0, 0x4d,
-                                    0x21, 0xa1, 0xe4, 0x80, 0xe3, 0xd5, 0xf2, 0xe3, 0x78, 0x31, 0x9a, 0xde, 0x9b, 0xdd, 0xda, 0x4c,
-                                    0x2e, 0x93, 0xb7, 0x4e, 0x34, 0x8d, 0x5e, 0xe3, 0x2e, 0xd4, 0x6a, 0x1a, 0xe6, 0x25, 0x66, 0xe0 };
-  BYTE generated[64] =            { 0xf1, 0xdf, 0xe8, 0x33, 0x08, 0x11, 0xec, 0xd1, 0x0a, 0xeb, 0x68, 0x72, 0x8f, 0xac, 0x57, 0xb0,
-                                    0x5d, 0xc8, 0xb4, 0x11, 0x6d, 0xfc, 0xc0, 0x66, 0xc4, 0xfb, 0xb6, 0x54, 0xb3, 0x17, 0xfb, 0x0e,
-                                    0x01, 0x12, 0x65, 0x74, 0x8f, 0x79, 0x29, 0xb0, 0x18, 0x03, 0x66, 0x62, 0x5d, 0xe0, 0x66, 0x5b,
-                                    0x11, 0x6c, 0x87, 0x8b, 0x0f, 0x05, 0xba, 0xd8, 0x31, 0x94, 0x16, 0x25, 0x88, 0x24, 0xdf, 0xdc };
-  BYTE parmblock_seeded[240] =    { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                    0x00, 0x41, 0xf5, 0x9e, 0xd5, 0x80, 0x25, 0xaa, 0x04, 0x0e, 0x42, 0x04, 0x3c, 0xa5, 0xd1, 0x21,
-                                    0xb4, 0x94, 0x20, 0x25, 0xe6, 0x16, 0xb0, 0x95, 0xb7, 0xfb, 0x26, 0x6d, 0xdb, 0x63, 0x65, 0xb6,
-                                    0x9b, 0xa6, 0x09, 0xc0, 0xbb, 0x9f, 0xfe, 0x2c, 0xb7, 0xdc, 0x31, 0x33, 0x87, 0xb0, 0x0c, 0x09,
-                                    0x5f, 0xbb, 0x2d, 0x2b, 0x80, 0x1a, 0xff, 0xfb, 0x12, 0x97, 0x9f, 0xbf, 0x42, 0x1b, 0x3a, 0x4d,
-                                    0xbc, 0x7b, 0x21, 0x41, 0x9e, 0x7c, 0x62, 0x20, 0xd5, 0x08, 0xfe, 0x94, 0xf8, 0xa2, 0x5f, 0xee,
-                                    0xbe, 0x07, 0x9c, 0x1d, 0x02, 0xc0, 0xcd, 0x96, 0x5b, 0x3e, 0x51, 0x84, 0x4e, 0x5b, 0xfb, 0x22,
-                                    0xf4, 0xd1, 0x90, 0xfd, 0x57, 0x73, 0x86, 0xd1, 0x96, 0xac, 0x1b, 0xba, 0x14, 0xda, 0x99, 0x64,
-                                    0x00, 0x4b, 0xf2, 0x22, 0x39, 0xf6, 0xeb, 0xf3, 0xc2, 0xe4, 0xed, 0xf6, 0xa5, 0x3a, 0x7d, 0x82,
-                                    0x14, 0xda, 0x99, 0x64, 0x7c, 0xc1, 0xfc, 0x3b, 0xd9, 0x0d, 0xb2, 0x49, 0xcf, 0x0b, 0x82, 0x53,
-                                    0x1c, 0x30, 0xe5, 0x2d, 0x5e, 0xd3, 0x11, 0xb5, 0xaa, 0xc5, 0x2c, 0xf9, 0xe7, 0x67, 0x81, 0xc8,
-                                    0x84, 0x14, 0xb2, 0x36, 0x59, 0xf5, 0x5f, 0x54, 0xfa, 0x28, 0xa9, 0x08, 0x81, 0x46, 0xcd, 0x2d,
-                                    0x37, 0xaa, 0x9c, 0x0e, 0xa3, 0xfd, 0x06, 0xce, 0x26, 0x75, 0xf8, 0x95, 0x49, 0xb2, 0xa4, 0xcb,
-                                    0xb0, 0xd8, 0x53, 0xc3, 0xc6, 0xa0, 0x09, 0xf7, 0x33, 0xc5, 0xb3, 0xd2, 0xb3, 0x29, 0xd8, 0x9c,
-                                    0x60, 0xef, 0x29, 0xb9, 0x02, 0xf1, 0x39, 0x42, 0x49, 0xb1, 0x94, 0x18, 0xcd, 0xab, 0xf6, 0x28 };
-  BYTE parmblock_generated[240] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
-                                    0x00, 0x8d, 0xe7, 0xc1, 0x0f, 0x77, 0x11, 0x9d, 0xc6, 0xf3, 0x2f, 0xfa, 0xe1, 0xe0, 0x4e, 0xa3,
-                                    0xf1, 0x41, 0xc2, 0xfc, 0x62, 0xd8, 0xac, 0xd1, 0x91, 0x08, 0xd8, 0xb7, 0xaa, 0x6e, 0xe8, 0x09,
-                                    0xb7, 0xd6, 0xee, 0xee, 0x1a, 0x73, 0x0f, 0xe2, 0x62, 0xa1, 0x5e, 0x2d, 0x6f, 0x17, 0x8d, 0xd1,
-                                    0xf4, 0x09, 0xa9, 0x0e, 0x43, 0x50, 0x71, 0xd4, 0x7f, 0xa4, 0x7c, 0x5f, 0x67, 0x0f, 0x03, 0x14,
-                                    0x42, 0xbb, 0x6b, 0x11, 0x69, 0xf7, 0xdf, 0xb2, 0xf0, 0x36, 0xed, 0x5a, 0x15, 0x71, 0x9f, 0x08,
-                                    0xef, 0xd4, 0x94, 0x42, 0xf5, 0x49, 0x91, 0x93, 0x51, 0x1b, 0x92, 0x4f, 0xc1, 0x96, 0xaa, 0xb3,
-                                    0xa7, 0xc2, 0xbb, 0x8c, 0xaa, 0x8b, 0xae, 0xd2, 0x0f, 0x45, 0xd0, 0x3d, 0xff, 0xb8, 0x74, 0x6e,
-                                    0x00, 0x4b, 0xf2, 0x22, 0x39, 0xf6, 0xeb, 0xf3, 0xc2, 0xe4, 0xed, 0xf6, 0xa5, 0x3a, 0x7d, 0x82,
-                                    0xff, 0xb8, 0x74, 0x6e, 0x7c, 0xc1, 0xfc, 0x3b, 0xd9, 0x0d, 0xb2, 0x49, 0xcf, 0x0b, 0x82, 0x53,
-                                    0x1c, 0x30, 0xe5, 0x2d, 0x5e, 0xd3, 0x11, 0xb5, 0xaa, 0xc5, 0x2c, 0xf9, 0xe7, 0x67, 0x81, 0xc8,
-                                    0x84, 0x14, 0xb2, 0x36, 0x59, 0xf5, 0x5f, 0x54, 0xfa, 0x28, 0xa9, 0x08, 0x81, 0x46, 0xcd, 0x2d,
-                                    0x37, 0xaa, 0x9c, 0x0e, 0xa3, 0xfd, 0x06, 0xce, 0x26, 0x75, 0xf8, 0x95, 0x49, 0xb2, 0xa4, 0xcb,
-                                    0xb0, 0xd8, 0x53, 0xc3, 0xc6, 0xa0, 0x09, 0xf7, 0x33, 0xc5, 0xb3, 0xd2, 0xb3, 0x29, 0xd8, 0x9c,
-                                    0x60, 0xef, 0x29, 0xb9, 0x02, 0xf1, 0x39, 0x42, 0x49, 0xb1, 0x94, 0x18, 0xcd, 0xab, 0xf6, 0x28 };
+  /* The ratio for Hercules' host random provider. */
+  static const BYTE trng_query_bits[8] = { 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x20 };
 
   RRE(inst, regs, r1, r2);
-  PER_ZEROADDR_CHECK( regs, 1 );
-  TXF_INSTR_CHECK( regs );
+  PER_ZEROADDR_CHECK(regs, 1);
+  TXF_INSTR_CHECK(regs);
 
   msa = get_msa(regs);
-  if (FACILITY_ENABLED( 057_MSA_EXTENSION_5,  regs ))
+  if(FACILITY_ENABLED(057_MSA_EXTENSION_5, regs))
     msa = 5;
-  if (msa < 5)
+  if(msa < 5)
     ARCH_DEP(program_interrupt)(regs, PGM_OPERATION_EXCEPTION);
+
+  if(unlikely(!r1 || (r1 & 1) || !r2 || (r2 & 1)))
+    ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
 
 #ifdef OPTION_PRNO_DEBUG
   WRMSG(HHC90100, "D", "PRNO: perform random number operation");
-  WRMSG(HHC90104, "D", 0, regs->GR(0));
-  WRMSG(HHC90105, "D", TRUEFALSE(GR0_m(regs)));
   WRMSG(HHC90106, "D", GR0_fc(regs));
-  WRMSG(HHC90104, "D", 1, regs->GR(1));
-  WRMSG(HHC90104, "D", r1, regs->GR(r1));
-  WRMSG(HHC90104, "D", r1 + 1, regs->GR(r1+1));
-  WRMSG(HHC90104, "D", r2, regs->GR(r2));
-  WRMSG(HHC90104, "D", r2 + 1, regs->GR(r2+1));
 #endif
 
-  if (!sysblk.PRNOrandhand)
-    VERIFY( hopen_CSRNG( &sysblk.PRNOrandhand ) );
-
-  /* Initialize values */
-  fc = GR0_fc(regs);
-  modifier_bit = GR0_m(regs);
-  switch(fc)
+  switch(GR0_fc(regs))
   {
     case 0: /* Query */
-    {
       ARCH_DEP(vstorec)(query_bits, 15, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-      /* Set condition code 0 */
       regs->psw.cc = 0;
       return;
-    }
-    case 3: /* DRNG */
-    {
-      /* Fetch the parameter block */
-      ARCH_DEP(vfetchc)(DRNG.drng_parmblock, 239, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-      /*      */
-      /* seed */
-      /*      */
-      if (GR0_m(regs))
-      {
-        randbytes = GR_A( r2 + 1, regs );
-        randaddr  = GR_A( r2,     regs );
-        randnum   = min( RAND_CHUNK_SIZE, randbytes );
-        ARCH_DEP(vfetchc)(entropy_input, randnum - 1, randaddr & ADDRESS_MAXWRAP(regs), 1, regs);
-        if (randbytes > RAND_CHUNK_SIZE)
-            ARCH_DEP(vfetchc)(entropy_input + RAND_CHUNK_SIZE, randbytes - (RAND_CHUNK_SIZE+1), randaddr & ADDRESS_MAXWRAP(regs), 1, regs);
-
-#ifdef OPTION_PRNO_DEBUG
-        logmsg("DRNG Seed: Input Parmblock = ");
-        for(n=0; n < 240; n++)
-          logmsg("%02x",(unsigned char) DRNG.drng_parmblock[n]);
-        logmsg("\n");
-        logmsg("DRNG Seed: Entropy Size = %"PRIu64"\n", (U64) (GR_A( r2 + 1, regs )));
-        logmsg("DRNG Seed: Entropy Data = ");
-        for(n=0; n < randbytes; n++)
-          logmsg("%02x",entropy_input[n]);
-        logmsg("\n");
-#endif
-        /* known answer test */
-        if ((randbytes == 64) && (!memcmp(entropy, entropy_input, 64)))
-        {
-          ARCH_DEP(vstorec)(parmblock_seeded, 239, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-          ARCH_DEP(vfetchc)(DRNG.drng_parmblock, 239, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-        }
-        else
-        /* pseudo seed */
-        {
-          if (!DRNG.drng.rc) DRNG.drng.sb = 0;
-          DRNG.drng.rc = CSWAP32( 1 );
-          VERIFY( hget_random_bytes( DRNG.drng.V, 111, &sysblk.PRNOrandhand ) );
-          VERIFY( hget_random_bytes( DRNG.drng.C, 111, &sysblk.PRNOrandhand ) );
-          ARCH_DEP(vstorec)(DRNG.drng_parmblock, 239, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-        }
-
-#ifdef OPTION_PRNO_DEBUG
-      logmsg("DRNG Seed: Output Parmblock = ");
-      for(n=0; n < 240; n++)
-        logmsg("%02x",(unsigned char) DRNG.drng_parmblock[n]);
-      logmsg("\n");
-#endif
-      }
+    case 3: /* SHA-512 DRNG */
+      if(GR0_m(regs))
+        ARCH_DEP(prno_drng_seed)(regs, r2);
       else
-      /*          */
-      /* generate */
-      /*          */
-      {
-        randaddr  = GR_A( r1,     regs );
-        randbytes = GR_A( r1 + 1, regs );
-#ifdef OPTION_PRNO_DEBUG
-        LOGMSG("+++ %s mode DRNG Generate: r1+1 randbytes = %"PRIu64"\n", regs->psw.amode64 ? "64" : regs->psw.amode ? "31" : "24",  randbytes );
-#endif
-
-        /* known answer test */
-        if ((randbytes == 64) && (!memcmp(parmblock_seeded, DRNG.drng_parmblock, 240)))
-        {
-          ARCH_DEP(vstorec)(generated, 63, randaddr & ADDRESS_MAXWRAP(regs), 1, regs);
-          ARCH_DEP(vstorec)(parmblock_generated, 239, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-          ARCH_DEP(vfetchc)(DRNG.drng_parmblock, 239, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-        }
-        else
-        /* real generate */
-        {
-          do
-          {
-            randnum = min( RAND_CHUNK_SIZE, randbytes );
-            VERIFY( hget_random_bytes( randbuf, randnum, &sysblk.PRNOrandhand ));
-            ARCH_DEP(vstorec)(randbuf, randnum - 1, randaddr & ADDRESS_MAXWRAP(regs), 1, regs);
-            if (randbytes > RAND_CHUNK_SIZE)
-            {
-              randbytes -=  RAND_CHUNK_SIZE;
-              randaddr  +=  RAND_CHUNK_SIZE;
-            }
-            else randbytes = 0;
-          }
-          while (randbytes);
-          DRNG.drng.rc = ARCH_DEP(vfetch4) ( regs->GR( 1 ) + 4, regs->GR( 1 ), regs ) + 1;
-          DRNG.drng.rc = CSWAP32( DRNG.drng.rc );
-          DRNG.drng.sb = ARCH_DEP(vfetch8) ( regs->GR( 1 ) + 8, regs->GR( 1 ), regs ) + GR_A( r1 + 1, regs );
-          DRNG.drng.sb = CSWAP64( DRNG.drng.sb );
-          VERIFY( hget_random_bytes( DRNG.drng.V, 111, &sysblk.PRNOrandhand ) );
-          ARCH_DEP(vstorec)(DRNG.drng_parmblock, 239, GR_A(1, regs) & ADDRESS_MAXWRAP(regs), 1, regs);
-        }
-        SET_GR_A( r1 + 1, regs, 0 );
-      }
-      /* Set condition code 0 */
-      regs->psw.cc = 0;
+        ARCH_DEP(prno_drng_generate)(regs, r1);
       return;
-    }
     case 112: /* TRNG-Query-Raw-to-Conditioned-Ratio */
     {
       /* Store the parameter block -- hardcoded for now */
@@ -5242,6 +5257,9 @@ DEF_INST(dyn_perform_random_number_operation)
     }
     case 114: /* TRNG */
     {
+      if(!sysblk.PRNOrandhand)
+        VERIFY(hopen_CSRNG(&sysblk.PRNOrandhand));
+
       if (GR_A( r1 + 1, regs ) != 0 )
       {
         randaddr  = GR_A( r1,     regs );
