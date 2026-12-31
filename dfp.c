@@ -203,15 +203,14 @@ VADR            effective_addr2;        /* Effective address         */
 /*      zero if no simulated-IEEE-exception event is recognized      */
 /*-------------------------------------------------------------------*/
 static BYTE
-fpc_signal_check(U32 cur_fpc, U32 src_fpc)
+fpc_signal_check(U32 cur_fpc, U32 src_fpc, U32 supported_flags)
 {
-U32     ff, sm, enabled_flags;      /* Mask and flag work areas  */
+U32     enabled_flags;
 BYTE    dxc;                        /* Data exception code or 0      */
 
     /* AND the current FPC flags with the source FPC mask */
-    ff = (cur_fpc & FPC_FLAGS) >> FPC_FLAG_SHIFT;
-    sm = (src_fpc & FPC_MASKS) >> FPC_MASK_SHIFT;
-    enabled_flags = (ff & sm)  << FPC_FLAG_SHIFT;
+    enabled_flags = cur_fpc & supported_flags
+                  & (src_fpc >> (FPC_MASK_SHIFT - FPC_FLAG_SHIFT));
 
     /* A simulated-IEEE-exception event is recognized
        if any current flag corresponds to the source mask */
@@ -239,6 +238,10 @@ BYTE    dxc;                        /* Data exception code or 0      */
     {
         dxc = DXC_IEEE_INEXACT_IISE;
     }
+    else if (enabled_flags & FPC_FLAG_SFQ)
+    {
+        dxc = DXC_DFP_SIM_QUANTUM;
+    }
     else
     {
         dxc = 0;
@@ -259,6 +262,7 @@ DEF_INST( load_fpc_and_signal )
 int             b2;                     /* Base of effective addr    */
 VADR            effective_addr2;        /* Effective address         */
 U32             src_fpc, new_fpc;       /* New value for FPC         */
+U32             supported_flags = FPC_FLAGS;
 BYTE            dxc;                    /* Data exception code       */
 
     S( inst, regs, b2, effective_addr2 );
@@ -273,16 +277,15 @@ BYTE            dxc;                    /* Data exception code       */
     /* Program check if reserved bits are non-zero */
     FPC_CHECK( src_fpc, regs );
 
-    /* OR the flags from the current FPC register */
+    /* OR the supported flags from the current FPC register */
 #if defined( FEATURE_037_FP_EXTENSION_FACILITY )
     if (FACILITY_ENABLED( 037_FP_EXTENSION, regs ))
-        new_fpc = src_fpc | (regs->fpc & FPC_FPX_FLAGS);
-    else
+        supported_flags = FPC_FPX_FLAGS;
 #endif
-        new_fpc = src_fpc | (regs->fpc & FPC_FLAGS);
+    new_fpc = src_fpc | (regs->fpc & supported_flags);
 
     /* Determine whether an event is to be signaled */
-    dxc = fpc_signal_check(regs->fpc, src_fpc);
+    dxc = fpc_signal_check(regs->fpc, src_fpc, supported_flags);
 
     /* Update the FPC register */
     regs->fpc = new_fpc;
@@ -304,6 +307,7 @@ DEF_INST( set_fpc_and_signal )
 {
 int             r1, r2;                 /* Values of R fields        */
 U32             src_fpc, new_fpc;       /* New value for FPC         */
+U32             supported_flags = FPC_FLAGS;
 BYTE            dxc;                    /* Data exception code       */
 
     RRE( inst, regs, r1, r2 );
@@ -317,16 +321,15 @@ BYTE            dxc;                    /* Data exception code       */
     /* Program check if reserved bits are non-zero */
     FPC_CHECK( src_fpc, regs );
 
-    /* OR the flags from the current FPC register */
+    /* OR the supported flags from the current FPC register */
 #if defined( FEATURE_037_FP_EXTENSION_FACILITY )
     if (FACILITY_ENABLED( 037_FP_EXTENSION, regs ))
-        new_fpc = src_fpc | (regs->fpc & FPC_FPX_FLAGS);
-    else
+        supported_flags = FPC_FPX_FLAGS;
 #endif
-        new_fpc = src_fpc | (regs->fpc & FPC_FLAGS);
+    new_fpc = src_fpc | (regs->fpc & supported_flags);
 
     /* Determine whether an event is to be signaled */
-    dxc = fpc_signal_check(regs->fpc, src_fpc);
+    dxc = fpc_signal_check(regs->fpc, src_fpc, supported_flags);
 
     /* Update the FPC register */
     regs->fpc = new_fpc;
