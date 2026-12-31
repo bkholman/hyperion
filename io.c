@@ -1376,6 +1376,8 @@ int     i;
     SIE_INTERCEPT(regs);
     PTIO(IO,"DISCS");
 
+    effective_addr2 &= 0xFFFF;
+
     /* Hercules has as many channelsets as CSS's */
     if(effective_addr2 >= FEATURE_LCSS_MAX)
     {
@@ -1384,16 +1386,16 @@ int     i;
         return;
     }
 
-    /* If the addressed channel set is currently connected
-       then disconect channel set and return with cc0 */
-    if(regs->chanset == effective_addr2 && regs->chanset != 0xFFFF)
+    OBTAIN_INTLOCK(regs);
+
+    /* Disconnect the caller's own set even if this CPU is running. */
+    if (regs->chanset == effective_addr2)
     {
         regs->chanset = 0xFFFF;
+        RELEASE_INTLOCK(regs);
         regs->psw.cc = 0;
         return;
     }
-
-    OBTAIN_INTLOCK(regs);
 
     /* If the addressed channelset is connected to another
        CPU then return with cc0 */
