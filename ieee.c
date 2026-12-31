@@ -3583,13 +3583,8 @@ DEF_INST( convert_bfp_ext_to_fix32_reg )
     {
         newcc = (op2.v[FLOAT128_HI] & 0x8000000000000000ULL) ? 1 : 2;
 
-        if (op2_dataclass & (float_class_neg_subnormal | float_class_pos_subnormal))
-            op1 = 0;
-        else
-        {
-            SET_SF_RM_FROM_MASK( m3 );
-            op1 = f128_to_i32( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
-        }
+        SET_SF_RM_FROM_MASK( m3 );
+        op1 = f128_to_i32( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
     }
 
     IEEE_EXCEPTION_TRAP_XI( regs );
@@ -3657,13 +3652,8 @@ DEF_INST( convert_bfp_long_to_fix32_reg )
     {
         newcc = (op2.v & 0x8000000000000000ULL) ? 1 : 2;
 
-        if (op2_dataclass & (float_class_neg_subnormal | float_class_pos_subnormal))
-            op1 = 0;
-        else
-        {
-            SET_SF_RM_FROM_MASK( m3 );
-            op1 = f64_to_i32( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
-        }
+        SET_SF_RM_FROM_MASK( m3 );
+        op1 = f64_to_i32( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
     }
 
     IEEE_EXCEPTION_TRAP_XI( regs );
@@ -3727,13 +3717,8 @@ DEF_INST( convert_bfp_short_to_fix32_reg )
     else
     {
         newcc = (op2.v & 0x80000000) ? 1 : 2;
-        if (op2_dataclass & (float_class_neg_subnormal | float_class_pos_subnormal))
-            op1 = 0;
-        else
-        {
-            SET_SF_RM_FROM_MASK( m3 );
-            op1 = f32_to_i32( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
-        }
+        SET_SF_RM_FROM_MASK( m3 );
+        op1 = f32_to_i32( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
     }
 
     IEEE_EXCEPTION_TRAP_XI( regs );
@@ -3801,13 +3786,8 @@ DEF_INST( convert_bfp_ext_to_fix64_reg )
     {
         newcc = (op2.v[FLOAT128_HI] & 0x8000000000000000ULL) ? 1 : 2;
 
-        if (op2_dataclass & (float_class_neg_subnormal | float_class_pos_subnormal))
-            op1 = 0;
-        else
-        {
-            SET_SF_RM_FROM_MASK( m3 );
-            op1 = f128_to_i64( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
-        }
+        SET_SF_RM_FROM_MASK( m3 );
+        op1 = f128_to_i64( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
     }
 
     IEEE_EXCEPTION_TRAP_XI( regs );
@@ -3875,13 +3855,8 @@ DEF_INST( convert_bfp_long_to_fix64_reg )
     {
         newcc = (op2.v & 0x8000000000000000ULL) ? 1 : 2;
 
-        if (op2_dataclass & (float_class_neg_subnormal | float_class_pos_subnormal))
-            op1 = 0;
-        else
-        {
-            SET_SF_RM_FROM_MASK( m3 );
-            op1 = f64_to_i64( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
-        }
+        SET_SF_RM_FROM_MASK( m3 );
+        op1 = f64_to_i64( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
     }
 
     IEEE_EXCEPTION_TRAP_XI( regs );
@@ -3949,13 +3924,8 @@ DEF_INST( convert_bfp_short_to_fix64_reg )
     {
         newcc = (op2.v & 0x80000000) ? 1 : 2;
 
-        if (op2_dataclass & (float_class_neg_subnormal | float_class_pos_subnormal))
-            op1 = 0;
-        else
-        {
-            SET_SF_RM_FROM_MASK( m3 );
-            op1 = f32_to_i64( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
-        }
+        SET_SF_RM_FROM_MASK( m3 );
+        op1 = f32_to_i64( op2, softfloat_roundingMode, !SUPPRESS_INEXACT( m4 ));
     }
 
     IEEE_EXCEPTION_TRAP_XI( regs );
@@ -5329,7 +5299,10 @@ DEF_INST( load_rounded_bfp_long_to_short_reg )
 
 #if defined( FEATURE_037_FP_EXTENSION_FACILITY )
     if (FACILITY_ENABLED( 037_FP_EXTENSION, regs ))
+    {
+        BFPRM_CHECK( m3, regs );
         SET_SF_RM_FROM_MASK( m3 );
+    }
     else
 #endif
     {
@@ -5393,7 +5366,10 @@ DEF_INST( load_rounded_bfp_ext_to_long_reg )
 
 #if defined( FEATURE_037_FP_EXTENSION_FACILITY )
     if (FACILITY_ENABLED( 037_FP_EXTENSION, regs ))
+    {
+        BFPRM_CHECK( m3, regs );
         SET_SF_RM_FROM_MASK( m3 );
+    }
     else
 #endif
     {
@@ -5464,7 +5440,10 @@ DEF_INST( load_rounded_bfp_ext_to_short_reg )
 
 #if defined( FEATURE_037_FP_EXTENSION_FACILITY )
     if (FACILITY_ENABLED( 037_FP_EXTENSION, regs ))
+    {
+        BFPRM_CHECK( m3, regs );
         SET_SF_RM_FROM_MASK( m3 );
+    }
     else
 #endif
     {
@@ -5931,6 +5910,9 @@ DEF_INST( multiply_bfp_short )
         FPC_MASK_IMO | FPC_MASK_IMU | FPC_MASK_IMX );
 }
 
+/* MULTIPLY AND ADD and MULTIPLY AND SUBTRACT evaluate the
+   third operand before the second when selecting a product NaN. */
+
 /*-------------------------------------------------------------------*/
 /* B31E MADBR - MULTIPLY AND ADD (long BFP)                    [RRD] */
 /*-------------------------------------------------------------------*/
@@ -5950,7 +5932,7 @@ DEF_INST( multiply_add_bfp_long_reg )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f64_mulAdd( op2, op3, op1 );
+    ans = f64_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
@@ -5990,7 +5972,7 @@ DEF_INST( multiply_add_bfp_long )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f64_mulAdd( op2, op3, op1 );
+    ans = f64_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
@@ -6028,7 +6010,7 @@ DEF_INST( multiply_add_bfp_short_reg )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f32_mulAdd( op2, op3, op1 );
+    ans = f32_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
@@ -6068,7 +6050,7 @@ DEF_INST( multiply_add_bfp_short )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f32_mulAdd( op2, op3, op1 );
+    ans = f32_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
@@ -6113,7 +6095,7 @@ DEF_INST( multiply_subtract_bfp_long_reg )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f64_mulAdd( op2, op3, op1 );
+    ans = f64_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
@@ -6160,7 +6142,7 @@ DEF_INST( multiply_subtract_bfp_long )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f64_mulAdd( op2, op3, op1 );
+    ans = f64_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
@@ -6205,7 +6187,7 @@ DEF_INST( multiply_subtract_bfp_short_reg )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f32_mulAdd( op2, op3, op1 );
+    ans = f32_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
@@ -6252,7 +6234,7 @@ DEF_INST( multiply_subtract_bfp_short )
     softfloat_exceptionFlags = 0;
     SET_SF_RM_FROM_FPC;
 
-    ans = f32_mulAdd( op2, op3, op1 );
+    ans = f32_mulAdd( op3, op2, op1 );
 
     if (softfloat_exceptionFlags)
     {
