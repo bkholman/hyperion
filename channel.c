@@ -1298,6 +1298,17 @@ PSA_3XX *psa;                           /* -> Prefixed storage area  */
             case CHP_TYPE_BYTE:
                 chanid = CHANNEL_MPX;
                 break;
+            case CHP_TYPE_EIO:
+                /* Emulated paths act as block multiplexors on the 3033. */
+                if (regs->cpumodel != 0x3033)
+                {
+                    chanid = CHANNEL_BMX;
+                    break;
+                }
+                /* fall through */
+            case CHP_TYPE_BLOCK:
+                chanid = (regs->CR_L(0) & CR0_BMPX) ? CHANNEL_BMX : CHANNEL_SEL;
+                break;
             default:
                 chanid = CHANNEL_BMX;
                 break;
