@@ -74,6 +74,9 @@ BYTE            serial[12+1] = {0};     /* Dasd serial number        */
     if (dev->fd >= 0)
         (dev->hnd->close)(dev);
 
+    dev->ckdlogbytes = 0;
+    dev->ckdlogseeks = 0;
+
     if(!sscanf(dev->typname,"%hx",&(dev->devtype)))
         dev->devtype = 0x3380;
 

@@ -119,6 +119,8 @@
 #define CKDORIENT_KEY           3       /* Oriented after key field  */
 #define CKDORIENT_DATA          4       /* Oriented after data field */
 #define CKDORIENT_EOT           5       /* Oriented after end of trk */
+#define CKDORIENT_HOME          6       /* Oriented after home addr  */
+#define CKD_SECTOR_BYPASS       0xFF    /* No rotational positioning */
 
 /* Path state byte for Sense Path Group ID command */
 #define SPG_PATHSTAT            0xC0    /* Pathing status bits...    */
@@ -230,6 +232,9 @@ BYTE            serial[12+1] = {0};     /* Dasd serial number        */
     /* For re-initialisation, close the existing file, if any */
     if (dev->fd >= 0)
         (dev->hnd->close)(dev);
+
+    dev->ckdlogbytes = 0;
+    dev->ckdlogseeks = 0;
 
     if(!sscanf(dev->typname,"%hx",&(dev->devtype)))
         dev->devtype = 0x3380;
@@ -1247,6 +1252,9 @@ int ckd_dasd_used (DEVBLK *dev)
 #define SR_DEV_CKD_TRKOF        ( SR_DEV_CKD | 0x04e )
 #define SR_DEV_CKD_SSI          ( SR_DEV_CKD | 0x04f )
 #define SR_DEV_CKD_WRHA         ( SR_DEV_CKD | 0x050 )
+#define SR_DEV_CKD_SETSECTOR    ( SR_DEV_CKD | 0x051 )
+#define SR_DEV_CKD_LOGBYTES     ( SR_DEV_CKD | 0x052 )
+#define SR_DEV_CKD_LOGSEEKS     ( SR_DEV_CKD | 0x053 )
 
 /*-------------------------------------------------------------------*/
 /* Hercules suspend                                                  */
@@ -1296,6 +1304,9 @@ int ckd_dasd_hsuspend( DEVBLK* dev, void* file )
     SR_WRITE_VALUE( file, SR_DEV_CKD_TRKOF,    dev->ckdtrkof,                 1          );
     SR_WRITE_VALUE( file, SR_DEV_CKD_SSI,      dev->ckdssi,                   1          );
     SR_WRITE_VALUE( file, SR_DEV_CKD_WRHA,     dev->ckdwrha,                  1          );
+    SR_WRITE_VALUE( file, SR_DEV_CKD_SETSECTOR, dev->ckdsetsector, sizeof(dev->ckdsetsector) );
+    SR_WRITE_VALUE( file, SR_DEV_CKD_LOGBYTES,  dev->ckdlogbytes,  sizeof(dev->ckdlogbytes) );
+    SR_WRITE_VALUE( file, SR_DEV_CKD_LOGSEEKS,  dev->ckdlogseeks,  sizeof(dev->ckdlogseeks) );
 
     return 0;
 }
@@ -1308,6 +1319,11 @@ int ckd_dasd_hresume(DEVBLK *dev, void *file)
 u_int   rc;
 size_t  key, len;
 BYTE byte;
+
+    /* Older suspend records do not include a sector or usage fields. */
+    dev->ckdsetsector = CKD_SECTOR_BYPASS;
+    dev->ckdlogbytes = 0;
+    dev->ckdlogseeks = 0;
 
     do {
         SR_READ_HDR(file, key, len);
@@ -1447,6 +1463,15 @@ BYTE byte;
         case SR_DEV_CKD_WRHA:
             SR_READ_VALUE(file, len, &rc, sizeof(rc));
             dev->ckdwrha = rc;
+            break;
+        case SR_DEV_CKD_SETSECTOR:
+            SR_READ_VALUE(file, len, &dev->ckdsetsector, sizeof(dev->ckdsetsector));
+            break;
+        case SR_DEV_CKD_LOGBYTES:
+            SR_READ_VALUE(file, len, &dev->ckdlogbytes, sizeof(dev->ckdlogbytes));
+            break;
+        case SR_DEV_CKD_LOGSEEKS:
+            SR_READ_VALUE(file, len, &dev->ckdlogseeks, sizeof(dev->ckdlogseeks));
             break;
         default:
             SR_READ_SKIP(file, len);
@@ -1640,6 +1665,12 @@ int             rc;                     /* Return code               */
     rc = ckd_read_cchh (dev, cyl, head, unitstat);
     if (rc < 0) return -1;
 
+    /* Format-6 access motions count cylinder changes.  Re-reading a
+       track or moving to a different head on that cylinder is free. */
+    if (dev->devtype == 0x3350 && cyl != dev->ckdcurcyl &&
+        dev->ckdlogseeks != UINT16_MAX)
+        dev->ckdlogseeks++;
+
     /* Set device orientation fields */
     dev->ckdcurcyl = cyl;
     dev->ckdcurhead = head;
@@ -1739,6 +1770,195 @@ int             head;                   /* Next head for multitrack  */
 } /* end function mt_advance */
 
 /*-------------------------------------------------------------------*/
+/* Rotational positions and format capacity in packed CKD images     */
+/*-------------------------------------------------------------------*/
+static bool ckd_track_record(const DEVBLK *dev, int offset, CKD_RECHDR *record,
+                             int *next)
+{
+    if (!dev->buf || offset < CKD_TRKHDR_SIZE ||
+        offset > dev->bufoffhi - CKD_RECHDR_SIZE)
+        return false;
+
+    memcpy(record, dev->buf + offset, CKD_RECHDR_SIZE);
+    *next = offset + CKD_RECHDR_SIZE;
+    if (memcmp(record, &CKD_ENDTRK, CKD_ENDTRK_SIZE) != 0)
+        *next += record->klen + fetch_hw(record->dlen);
+    return *next <= dev->bufoffhi;
+}
+
+static int ckd_round_up(int length, int unit)
+{
+    return (length + unit - 1) / unit;
+}
+
+/* IBM 3390 GX26-4577 and 3380 GA26-1664 space calculations.  The
+   native 3350 measures rotational distance in byte periods instead. */
+static int ckd_record_span(const CKDDEV *type, int keylen, int datalen)
+{
+    if (type->devt == 0x3350)
+        return type->f2 + MAX(datalen, 1) + (keylen ? type->f1 + keylen : 0);
+
+    if (type->devt == 0x3380)
+        return ckd_round_up(datalen + type->f2, type->f1) +
+               (keylen ? ckd_round_up(keylen + type->f3, type->f1) : 0);
+
+    /* 3390 count/gap and data cells, plus optional key cells. */
+    int data_ecc = type->f4 * ckd_round_up(datalen + type->f6, 2 * type->f5);
+    int key_ecc = type->f4 * ckd_round_up(keylen + type->f6, 2 * type->f5);
+    return type->f2 + ckd_round_up(datalen + type->f6 + data_ecc, type->f1) +
+           (keylen ? type->f3 + ckd_round_up(keylen + type->f6 + key_ecc, type->f1) : 0);
+}
+
+static bool ckd_has_rps_geometry(const DEVBLK *dev)
+{
+    return dev->devtype == 0x3350 || dev->devtype == 0x3380 || dev->devtype == 0x3390;
+}
+
+static int ckd_first_count_position(const CKDDEV *type)
+{
+    /* The 3350 starts at the count field of R0.  The 3380 and 3390
+       constants from RDC include the standard HA/R0 and count gap. */
+    if (type->devt == 0x3350)
+        return 212;
+    return (type->har0 + 2 * (type->rpscalc >> 8)) / type->f1;
+}
+
+static int ckd_sector_width(const CKDDEV *type)
+{
+    return type->devt == 0x3350 ? 156 : type->rpscalc & 0xff;
+}
+
+static bool ckd_sector_command(BYTE code)
+{
+    switch (code & 0x7f)
+    {
+        case 0x06: /* READ DATA */
+        case 0x0e: /* READ KEY AND DATA */
+        case 0x12: /* READ COUNT */
+        case 0x1e: /* READ CKD */
+        case 0x29: /* SEARCH KEY EQUAL */
+        case 0x31: /* SEARCH ID EQUAL */
+        case 0x49: /* SEARCH KEY HIGH */
+        case 0x51: /* SEARCH ID HIGH */
+        case 0x5e: /* READ MULTIPLE CKD */
+        case 0x69: /* SEARCH KEY EQUAL OR HIGH */
+        case 0x71: /* SEARCH ID EQUAL OR HIGH */
+            return true;
+    }
+    return false;
+}
+
+static bool ckd_position_sector(DEVBLK *dev, BYTE sector)
+{
+    const CKDDEV *type = dev->ckdtab;
+    int offset = CKD_TRKHDR_SIZE;
+
+    if (sector != 0)
+    {
+        int position = ckd_first_count_position(type);
+        /* IBM 3350 OPER 203-205.  Reconnect three sectors early and
+           allow the 14 byte periods preceding the count address mark. */
+        int target = type->devt == 0x3350 ?
+            (sector - 3) * ckd_sector_width(type) + 14 :
+            sector * ckd_sector_width(type);
+
+        for (;;)
+        {
+            CKD_RECHDR record;
+            int next;
+
+            if (!ckd_track_record(dev, offset, &record, &next))
+                return false;
+            if (memcmp(&record, &CKD_ENDTRK, CKD_ENDTRK_SIZE) == 0 ||
+                (record.rec != 0 && position >= target))
+                break;
+            if (record.rec != 0 || type->devt == 0x3350)
+                position += ckd_record_span(type, record.klen, fetch_hw(record.dlen));
+            offset = next;
+        }
+    }
+
+    /* The usual count scan takes over, including its index crossing
+       and end-of-cylinder checks when there was no later count. */
+    dev->bufoff = offset;
+    dev->ckdorient = CKDORIENT_INDEX;
+    dev->ckdxmark = 0;
+    return true;
+}
+
+static BYTE ckd_read_sector(const DEVBLK *dev, BYTE prevcode)
+{
+    if (!ckd_has_rps_geometry(dev) || dev->ckdcurrec == 0 ||
+        !(ckd_sector_command(prevcode) || (prevcode & 0x7f) == 0x05 ||
+          (prevcode & 0x7f) == 0x0d || prevcode == 0x1d || prevcode == 0x01 ||
+          prevcode == 0x02))
+        return 0;
+
+    int selected = dev->bufoff - CKD_RECHDR_SIZE;
+    switch (dev->ckdorient)
+    {
+        case CKDORIENT_DATA:
+            selected -= dev->ckdcurdl;
+            /* fall through */
+        case CKDORIENT_KEY:
+            selected -= dev->ckdcurkl;
+            /* fall through */
+        case CKDORIENT_COUNT:
+            break;
+        default:
+            return 0;
+    }
+
+    const CKDDEV *type = dev->ckdtab;
+    int position = ckd_first_count_position(type);
+    int offset = CKD_TRKHDR_SIZE;
+    while (offset < selected)
+    {
+        CKD_RECHDR record;
+        int next;
+
+        if (!ckd_track_record(dev, offset, &record, &next) ||
+            memcmp(&record, &CKD_ENDTRK, CKD_ENDTRK_SIZE) == 0)
+            return 0;
+        if (record.rec != 0 || type->devt == 0x3350)
+            position += ckd_record_span(type, record.klen, fetch_hw(record.dlen));
+        offset = next;
+    }
+
+    int result = position / ckd_sector_width(type);
+    return offset == selected && result < type->sectors ? (BYTE)result : 0;
+}
+
+static bool ckd_3390_format_fits(const DEVBLK *dev, int writeoff, int keylen, int datalen)
+{
+    /* Physical device limit includes R0.  The DASD table's usable
+       length excludes R0 and is also used by the image utilities. */
+    const int track_cells = 1749;
+    int used = ckd_record_span(dev->ckdtab, keylen, datalen);
+    int offset = CKD_TRKHDR_SIZE;
+
+    while (offset < writeoff)
+    {
+        CKD_RECHDR record;
+        int next;
+
+        if (!ckd_track_record(dev, offset, &record, &next) ||
+            memcmp(&record, &CKD_ENDTRK, CKD_ENDTRK_SIZE) == 0)
+            return false;
+        used += ckd_record_span(dev->ckdtab, record.klen, fetch_hw(record.dlen));
+        offset = next;
+    }
+
+    return offset == writeoff && used <= track_cells;
+}
+
+static void ckd_log_read(DEVBLK *dev, U32 bytes)
+{
+    if (dev->devtype == 0x3350)
+        dev->ckdlogbytes += MIN(bytes, UINT32_MAX - dev->ckdlogbytes);
+}
+
+/*-------------------------------------------------------------------*/
 /* Read count field                                                  */
 /*-------------------------------------------------------------------*/
 static int ckd_read_count ( DEVBLK *dev, BYTE code,
@@ -1748,7 +1968,7 @@ int             rc;                     /* Return code               */
 bool            skipr0 = false;         /* true=Skip record zero     */
 int             cyl;                    /* Cylinder number for seek  */
 int             head;                   /* Head number for seek      */
-char           *orient[] = {"none", "index", "count", "key", "data", "eot"};
+char           *orient[] = {"none", "index", "count", "key", "data", "eot", "home"};
 
     /* Skip record 0 for all operations EXCEPT:
        READ TRACK, READ R0, SEARCH ID EQUAL, SEARCH ID HIGH, SEARCH
@@ -1987,6 +2207,7 @@ CKD_RECHDR      rechdr;                 /* CKD record header         */
 
         memcpy (buf, &dev->buf[dev->bufoff], dev->ckdcurkl);
         dev->bufoff += dev->ckdcurkl;
+        ckd_log_read(dev, dev->ckdcurkl);
     }
 
     /* Set the device orientation fields */
@@ -2041,6 +2262,7 @@ CKD_RECHDR      rechdr;                 /* Record header             */
         }
         memcpy (buf, &dev->buf[dev->bufoff], dev->ckdcurdl);
         dev->bufoff += dev->ckdcurdl;
+        ckd_log_read(dev, dev->ckdcurdl);
     }
 
     /* Set the device orientation fields */
@@ -2118,12 +2340,13 @@ BYTE            recnum;                 /* Record number             */
 BYTE            keylen;                 /* Key length                */
 U16             datalen;                /* Data length               */
 U32             ckdlen;                 /* Count+key+data length     */
+int             writeoff = dev->bufoff;
 
     /* If oriented to count or key field, skip key and data */
     if (dev->ckdorient == CKDORIENT_COUNT)
-        dev->bufoff += dev->ckdcurkl + dev->ckdcurdl;
+        writeoff += dev->ckdcurkl + dev->ckdcurdl;
     else if (dev->ckdorient == CKDORIENT_KEY)
-        dev->bufoff += dev->ckdcurdl;
+        writeoff += dev->ckdcurdl;
 
     /* Copy the count field from the buffer */
     memset( &rechdr, 0,          CKD_RECHDR_SIZE );
@@ -2138,7 +2361,9 @@ U32             ckdlen;                 /* Count+key+data length     */
     /* Calculate total count key and data size */
     ckdlen = CKD_RECHDR_SIZE + keylen + datalen;
 
-    if ((int)(dev->bufoff + ckdlen + CKD_ENDTRK_SIZE) >= dev->bufoffhi)
+    if (writeoff < CKD_TRKHDR_SIZE ||
+        writeoff >= dev->bufoffhi - (int)(ckdlen + CKD_ENDTRK_SIZE) ||
+        (dev->devtype == 0x3390 && !ckd_3390_format_fits(dev, writeoff, keylen, datalen)))
     {
         /* Unit check with invalid track format */
         ckd_build_sense( dev, 0, SENSE1_ITF, 0, 0, 0 );
@@ -2169,9 +2394,9 @@ U32             ckdlen;                 /* Count+key+data length     */
     }
 
     /* Write count key and data */
-    rc = (dev->hnd->write) (dev, dev->bufcur, dev->bufoff, buf, ckdlen, unitstat);
+    rc = (dev->hnd->write) (dev, dev->bufcur, writeoff, buf, ckdlen, unitstat);
     if (rc < 0) return -1;
-    dev->bufoff += ckdlen;
+    dev->bufoff = writeoff + ckdlen;
 
     /* Clear track overflow flag if we set it above */
     if (trk_ovfl)
@@ -2442,6 +2667,7 @@ BYTE            trk_ovfl;               /* == 1 if track ovfl write  */
         dev->ckdfcoun = 0;
         dev->ckdlmask = 0;
         dev->ckdtrkof = 0;
+        dev->ckdsetsector = CKD_SECTOR_BYPASS;
         /* ISW20030819-1 : Clear Write HA flag */
         dev->ckdwrha = 0;
         dev->ckdssdlen = 0;
@@ -2484,6 +2710,27 @@ BYTE            trk_ovfl;               /* == 1 if track ovfl write  */
            )
     )
         dev->ckdxmark = 0;
+
+    /* Retain the latest SET SECTOR until a read/search needs track
+       orientation.  Seeking or establishing home address replaces it. */
+    if (code == 0x02 || code == 0x07 || code == 0x0b || code == 0x13 ||
+        code == 0x1b || code == 0x27 || code == 0x47 || code == 0x4b ||
+        code == 0xe7 || (code & 0x7f) == 0x1a || (code & 0x7f) == 0x16 ||
+        (code & 0x7f) == 0x39)
+        dev->ckdsetsector = CKD_SECTOR_BYPASS;
+
+    if (dev->ckdsetsector != CKD_SECTOR_BYPASS && ckd_has_rps_geometry(dev) &&
+        ckd_sector_command(code))
+    {
+        BYTE requested = dev->ckdsetsector;
+        dev->ckdsetsector = CKD_SECTOR_BYPASS;
+        if (!ckd_position_sector(dev, requested))
+        {
+            ckd_build_sense(dev, 0, SENSE1_ITF, 0, 0, 0);
+            *unitstat = CSW_CE | CSW_DE | CSW_UC;
+            return;
+        }
+    }
 
     /* Note current operation for track overflow sense byte 3 */
     dev->ckdcuroper = (IS_CCW_READ( code )) ? 6 :
@@ -2981,9 +3228,9 @@ BYTE            trk_ovfl;               /* == 1 if track ovfl write  */
             }
         }
 
-        /* For multitrack operation outside domain of a Locate Record,
-           attempt to advance to the next track before reading R0 */
-        if (IS_CCW_MTRACK( code ) && dev->ckdlcount == 0)
+        /* Multitrack R0 reads the current track at home address. */
+        if (IS_CCW_MTRACK( code ) && dev->ckdlcount == 0 &&
+            dev->ckdorient != CKDORIENT_HOME)
         {
             rc = mt_advance (dev, unitstat, 1);
             if (rc < 0) break;
@@ -3229,6 +3476,7 @@ BYTE            trk_ovfl;               /* == 1 if track ovfl write  */
 
         /* Copy home address field to I/O buffer */
         memcpy (iobuf, &trkhdr, CKD_TRKHDR_SIZE);
+        dev->ckdorient = CKDORIENT_HOME;
 
         /* Save size and offset of data not used by this CCW */
         dev->ckdrem = (U16)(size - num);
@@ -4015,8 +4263,15 @@ seek_0x27:     /* SEEK AND SET SECTOR (Itel 7330 controller only) */
         *residual = count - num;
         if (count < 1) *more = 1;
 
-        /* Return sector number in I/O buffer */
-        iobuf[0] = 0;
+        /* Return the preceding record's sector and reset orientation. */
+        iobuf[0] = chained ? ckd_read_sector(dev, prevcode) : 0;
+        dev->ckdpos = (U16)num;
+        dev->ckdrem = (U16)(1 - num);
+        if (ckd_has_rps_geometry(dev))
+        {
+            dev->bufoff = CKD_TRKHDR_SIZE;
+            dev->ckdorient = CKDORIENT_INDEX;
+        }
 
         /* Return normal status */
         *unitstat = CSW_CE | CSW_DE;
@@ -4056,6 +4311,18 @@ seek_0x27:     /* SEEK AND SET SECTOR (Itel 7330 controller only) */
             ckd_build_sense( dev, SENSE_CR, 0, 0, FORMAT_0, MESSAGE_3 );
             *unitstat = CSW_CE | CSW_DE | CSW_UC;
             break;
+        }
+
+        if (ckd_has_rps_geometry(dev))
+        {
+            sector = iobuf[0];
+            if (sector != CKD_SECTOR_BYPASS && sector >= dev->ckdtab->sectors)
+            {
+                ckd_build_sense(dev, SENSE_CR, 0, 0, FORMAT_0, MESSAGE_4);
+                *unitstat = CSW_CE | CSW_DE | CSW_UC;
+                break;
+            }
+            dev->ckdsetsector = sector;
         }
 
         /* Return normal status */
@@ -4225,6 +4492,7 @@ seek_0x27:     /* SEEK AND SET SECTOR (Itel 7330 controller only) */
         *residual = count - num;
 
         /* Compare CCHH portion of track header with search argument */
+        dev->ckdorient = CKDORIENT_HOME;
         rc = memcmp(&(trkhdr.cyl), iobuf, num);
 
         /* Return status modifier if compare result matches */
@@ -4866,6 +5134,8 @@ seek_0x27:     /* SEEK AND SET SECTOR (Itel 7330 controller only) */
         size = CKD_RECHDR_SIZE + dev->ckdcurkl + dev->ckdcurdl;
         num = (count < size) ? count : size;
         *residual = count - num;
+        if (code == 0x1d && count < size)
+            *more = 1; /* Channel applies SLI to the padded write. */
 
         /* Return normal status */
         *unitstat = CSW_CE | CSW_DE;
@@ -5948,13 +6218,24 @@ seek_0x27:     /* SEEK AND SET SECTOR (Itel 7330 controller only) */
             break;
         }
 
-        /* Calculate residual byte count */
-        num = (count < 32) ? count : 32;
+        /* IBM 3350 Format 6 carries usage statistics in 24 bytes. */
+        size = dev->devtype == 0x3350 ? 24 : 32;
+        num = MIN(count, size);
         *residual = count - num;
-        if (count < 32) *more = 1;
+        if (count < size) *more = 1;
 
-        /* Build the buffered error log in the I/O area */
-        memset (iobuf, 0, 32);
+        memset(iobuf, 0, size);
+        if (dev->devtype == 0x3350)
+        {
+            iobuf[2] = 0x10;  /* Usage data present */
+            iobuf[7] = 0x60;  /* Format 6 */
+            STORE_FW(iobuf + 8, dev->ckdlogbytes);
+            STORE_HW(iobuf + 16, dev->ckdlogseeks);
+            dev->ckdlogbytes = 0;
+            dev->ckdlogseeks = 0;
+            dev->ckdpos = (U16)num;
+            dev->ckdrem = (U16)(size - num);
+        }
 
         /* Return unit status */
         *unitstat = CSW_CE | CSW_DE;
