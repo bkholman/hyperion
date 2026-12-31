@@ -97,7 +97,7 @@ void ARCH_DEP( checkstop_all_cpus )( REGS* regs )
 /*-------------------------------------------------------------------*/
 /* Store current PSW at a specified absolute address in main storage */
 /*-------------------------------------------------------------------*/
-void ARCH_DEP( store_psw )( REGS* regs, BYTE* addr )
+static void ARCH_DEP( store_psw_with_ilc )( REGS* regs, BYTE* addr, BYTE ilc )
 {
     /* Ensure psw.IA is set */
     if (!regs->psw.zeroilc)
@@ -109,24 +109,29 @@ void ARCH_DEP( store_psw )( REGS* regs, BYTE* addr )
         // 390 or 370 EC-mode
 
 #if !defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
-        STORE_DW( addr, make_psw64( regs, 390, false ));
+        STORE_DW( addr, do_make_psw64( &regs->psw, ilc, 390, false ));
 #endif
 
 #if defined( FEATURE_BCMODE )
 
     else    // 370 BC-mode
 
-        STORE_DW( addr, make_psw64( regs, 370, true ));
+        STORE_DW( addr, do_make_psw64( &regs->psw, ilc, 370, true ));
 
 #elif defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
 
     // 64-bit z/Architecture mode
 
-    STORE_DW( addr + 0, make_psw64( regs, 900, false ));
+    STORE_DW( addr + 0, do_make_psw64( &regs->psw, ilc, 900, false ));
     STORE_DW( addr + 8, regs->psw.IA_G );
 
 #endif
-} /* end function ARCH_DEP(store_psw) */
+}
+
+void ARCH_DEP( store_psw )( REGS* regs, BYTE* addr )
+{
+    ARCH_DEP( store_psw_with_ilc )( regs, addr, REAL_ILC( regs ));
+}
 
 /*-------------------------------------------------------------------*/
 /* Load current PSW from a specified address in main storage         */
@@ -1316,8 +1321,8 @@ bool    intercept;                      /* False for virtual pgmint  */
         int pgmintloop = 0;
         int detect_pgmintloop = FACILITY_ENABLED( HERC_DETECT_PGMINTLOOP, realregs );
 
-        /* Store current PSW at PSA+X'28' or PSA+X'150' for ESAME */
-        ARCH_DEP( store_psw )( realregs, psa->pgmold );
+        /* Use the interruption's ILC captured before EXECUTE state was cleared. */
+        ARCH_DEP( store_psw_with_ilc )( realregs, psa->pgmold, ilc );
 
         /* Save program old psw */
         if (detect_pgmintloop)
