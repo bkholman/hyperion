@@ -1337,6 +1337,9 @@ struct TELNET {
         BYTE    send_err;               /* Socket send() failure     */
         BYTE    overflow;               /* Too much data accumulated */
         BYTE    overrun;                /* Unexpected extra data     */
+        bool    fmhost_lan;             /* MainOS LAN user terminal  */
+        bool    fmhost_waiting_vtam;    /* Awaiting native sign-on   */
+        U32     fmhost_connection;     /* Local supervisor token    */
 };
 
 

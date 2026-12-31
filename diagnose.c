@@ -25,6 +25,7 @@
 #include "hercules.h"
 #include "opcode.h"
 #include "inline.h"
+#include "fmhost_break_scope.h"
 
 #ifndef COMPILE_THIS_ONLY_ONCE
 #define COMPILE_THIS_ONLY_ONCE
@@ -675,6 +676,9 @@ U32   code;
         if(!(sysblk.diag8opt & DIAG8CMD_ENABLE))
             ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
 
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+        fmhost_core_release_break();
+#endif
         sysblk.instbreak = 0;
         SET_IC_TRACE;
         break;
@@ -689,6 +693,9 @@ U32   code;
         if(!(sysblk.diag8opt & DIAG8CMD_ENABLE))
             ARCH_DEP(program_interrupt)(regs, PGM_SPECIFICATION_EXCEPTION);
 
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+        fmhost_core_release_break();
+#endif
         sysblk.instbreak = 1;
         SET_IC_TRACE;
         break;

@@ -1611,8 +1611,14 @@ static void do_shutdown_now()
 
     hdl_atexit();
 
+    const char* managed_console = getenv( "FMHOST_TIMESTAMPED_CONSOLE" );
+    const bool managed = sysblk.NoUI_mode && managed_console && strcmp( managed_console, "1" ) == 0;
+
     // "All termination routines complete"
-    fprintf( stdout, MSG( HHC01424, "I" ));
+    if (managed)
+        WRMSG( HHC01424, "I" );
+    else
+        fprintf( stdout, MSG( HHC01424, "I" ));
 
     /*
     logmsg("Terminating threads\n");
@@ -1623,12 +1629,18 @@ static void do_shutdown_now()
     */
 
     // "Hercules shutdown complete"
-    fprintf( stdout, MSG( HHC01425, "I" ));
+    if (managed)
+        WRMSG( HHC01425, "I" );
+    else
+        fprintf( stdout, MSG( HHC01425, "I" ));
 
     sysblk.shutfini = TRUE;    // (shutdown is now complete)
 
     // "Hercules terminated"
-    fprintf( stdout, MSG( HHC01412, "I" ));
+    if (managed)
+        WRMSG( HHC01412, "I" );
+    else
+        fprintf( stdout, MSG( HHC01412, "I" ));
 
     //                     PROGRAMMING NOTE
 

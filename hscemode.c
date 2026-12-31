@@ -18,6 +18,7 @@ DISABLE_GCC_UNUSED_FUNCTION_WARNING;
 
 #include "hercules.h"
 #include "opcode.h"
+#include "fmhost_break_scope.h"
 
 /*-------------------------------------------------------------------*/
 /*    architecture dependent 'pr_cmd' prefix command handler         */
@@ -1381,7 +1382,17 @@ int trace_cmd( int argc, char* argv[], char* cmdline )
         c[0] = '-';
 
     /* Process their request */
-    unlock = (TRY_OBTAIN_INTLOCK( NULL ) == 0);
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+    if (!trace && (on || off || update) && !are_cpu_thread( NULL ))
+    {
+        /* Serialize native panel breakpoint changes with the Host slot. */
+        unlock = !have_lock( &sysblk.intlock );
+        if (unlock)
+            OBTAIN_INTLOCK( NULL );
+    }
+    else
+#endif
+        unlock = (TRY_OBTAIN_INTLOCK( NULL ) == 0);
     {
         /* Update and/or enable/disable tracing/stepping */
         if (on || off || update)
@@ -1419,6 +1430,11 @@ int trace_cmd( int argc, char* argv[], char* cmdline )
             }
             else // (step || breakp)
             {
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+                /* A manual replacement owns this slot even when it sets
+                 * exactly the same address as the prior scoped stop. */
+                fmhost_core_release_break();
+#endif
                 if (update)
                 {
                     sysblk.breakaddr[0] = addr[0];

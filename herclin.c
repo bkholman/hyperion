@@ -19,6 +19,7 @@
 
 #include "hstdinc.h"
 #include "hercules.h"
+#include "opcode.h"
 
 /**********************************************/
 /* The following function is the LOG callback */
@@ -30,6 +31,22 @@
 
 bool hercules_has_exited = false;
 
+#if !defined( _MSVC_ )
+static FILE* callback_output;
+#else
+#define callback_output stdout
+#endif
+static bool callback_line_open;
+static bool fmhost_timestamped_console;
+
+#if defined( _MSVC_ )
+#define FMHOST_LOCK_OUTPUT() _lock_file( callback_output )
+#define FMHOST_UNLOCK_OUTPUT() _unlock_file( callback_output )
+#else
+#define FMHOST_LOCK_OUTPUT() flockfile( callback_output )
+#define FMHOST_UNLOCK_OUTPUT() funlockfile( callback_output )
+#endif
+
 void log_callback( const char* msg, size_t msglen )
 {
     UNREFERENCED( msg );
@@ -40,10 +57,220 @@ void log_callback( const char* msg, size_t msglen )
         return;
     }
 
-    fflush( stdout );
-    fwrite( msg, 1, msglen, stdout );
-    fflush( stdout );
+    if (fmhost_timestamped_console)
+        return;
+
+    FMHOST_LOCK_OUTPUT();
+    fwrite( msg, 1, msglen, callback_output );
+    callback_line_open = msg[ msglen - 1 ] != '\n';
+    fflush( callback_output );
+    FMHOST_UNLOCK_OUTPUT();
     fflush( stderr );
+}
+
+/* The engine logger may also write to a file or add diagnostic prefixes.
+ * Observations go only to the supervisor's preserved output stream. */
+static void fmhost_inspection_reply( const char* format, ... )
+{
+    va_list args;
+    va_start( args, format );
+    FMHOST_LOCK_OUTPUT();
+    if (callback_line_open)
+        fputc( '\n', callback_output );
+    vfprintf( callback_output, format, args );
+    fflush( callback_output );
+    callback_line_open = false;
+    FMHOST_UNLOCK_OUTPUT();
+    va_end( args );
+}
+
+#include "fmhost_device_inspection.h"
+#include "fmhost_rates.h"
+#include "fmhost_storage_inspection.h"
+#include "fmhost_execution.h"
+#include "fmhost_disassembly.h"
+#include "fmhost_tape.h"
+
+/* Managed MainOS terminals have a fresh VTAM session per connection. The
+ * supervisor releases the display only after VTAM reports it inactive. */
+static bool fmhost_vtam_terminal(const char* command, COMMANDHANDLER process_command)
+{
+    static const char prefix[] = "FMHOST32702 ";
+    unsigned int address, token;
+    char action[6], extra;
+    const char* enabled;
+    bool begin = false, activate = false;
+    if (strncmp(command, prefix, sizeof(prefix) - 1) != 0)
+        return false;
+    enabled = getenv("FMHOST_DIRECT_TSO");
+    if (!enabled || strcmp(enabled, "1") != 0
+        || sscanf(command + sizeof(prefix) - 1, "%5s %4x %u %c", action, &address, &token, &extra) != 3
+        || address < 0x00C0 || address > 0x00C6
+        || (strcmp(action, "START") != 0 && strcmp(action, "OPEN") != 0 && strcmp(action, "CLOSE") != 0))
+        return true;
+
+    obtain_lock(&sysblk.config);
+    DEVBLK* dev = find_device_by_devnum(0, (U16)address);
+    if (dev && dev->devtype == 0x3270)
+    {
+        OBTAIN_DEVLOCK(dev);
+        TELNET* terminal = dev->tn;
+        if (dev->connected && terminal && terminal->fmhost_connection == token
+            && terminal->fmhost_waiting_vtam)
+        {
+            if (strcmp(action, "START") == 0)
+                begin = true;
+            else if (strcmp(action, "OPEN") == 0)
+            {
+                terminal->fmhost_waiting_vtam = false;
+                activate = true;
+            }
+            else
+                shutdown(terminal->csock, SHUT_RDWR);
+        }
+        RELEASE_DEVLOCK(dev);
+    }
+    release_lock(&sysblk.config);
+    if (begin || activate)
+    {
+        char vary[40];
+        snprintf(vary, sizeof(vary), "/V NET,%s,ID=CUU%03X", begin ? "INACT,I" : "ACT", address);
+        process_command(vary);
+    }
+    return true;
+}
+
+/*
+ * Private FrameMaestro Host inspection channel, enabled by the local supervisor.
+ * Reserved requests never enter the panel parser, command history, or guest.
+ * Requests carry a fixed-width ID, CPU number, and optional register format.
+ */
+#define FMHOST_PSW_PREFIX "FMHOSTPSW1 "
+#define FMHOST_PSW_TOKEN_LENGTH 36
+#define FMHOST_REG_FORMAT "REGS1"
+#define FMHOST_REG_COUNT 16
+#define FMHOST_REG_MAX_HEX (FMHOST_REG_COUNT * 16)
+
+static void fmhost_hex_bank( char* hex, const U64 bank[ FMHOST_REG_COUNT ], int width )
+{
+    int index;
+    for (index = 0; index < FMHOST_REG_COUNT; ++index)
+        snprintf( hex + index * width, (size_t) width + 1, "%0*"PRIX64, width, bank[ index ] );
+}
+
+static bool fmhost_inspect_psw( const char* command )
+{
+    const char* token;
+    const char* architecture = NULL;
+    const char* state = "running";
+    unsigned int cpu;
+    int arch = -1;
+    bool include_regs;
+    char data[ 768 ];
+    QWORD psw;
+    U64 general[ FMHOST_REG_COUNT ];
+    U64 control[ FMHOST_REG_COUNT ];
+    U64 access[ FMHOST_REG_COUNT ];
+    size_t i;
+
+    if (strncmp( command, FMHOST_PSW_PREFIX, sizeof( FMHOST_PSW_PREFIX ) - 1 ) != 0)
+        return false;
+
+    token = command + sizeof( FMHOST_PSW_PREFIX ) - 1;
+    if (strlen( token ) < FMHOST_PSW_TOKEN_LENGTH + 3 ||
+        token[ FMHOST_PSW_TOKEN_LENGTH ] != ' ')
+        return true;
+    include_regs = strcmp( token + FMHOST_PSW_TOKEN_LENGTH + 3, " " FMHOST_REG_FORMAT ) == 0;
+    if (!include_regs && token[ FMHOST_PSW_TOKEN_LENGTH + 3 ])
+        return true;
+
+    for (i = 0; i < FMHOST_PSW_TOKEN_LENGTH; ++i)
+    {
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+        {
+            if (token[ i ] != '-')
+                return true;
+        }
+        else if (!strchr( "0123456789ABCDEF", token[ i ] ))
+            return true;
+    }
+
+    if (!strchr( "0123456789ABCDEF", token[ FMHOST_PSW_TOKEN_LENGTH + 1 ] ) ||
+        !strchr( "0123456789ABCDEF", token[ FMHOST_PSW_TOKEN_LENGTH + 2 ] ) ||
+        sscanf( token + FMHOST_PSW_TOKEN_LENGTH + 1, "%2x", &cpu ) != 1)
+        return true;
+
+    STRLCPY( data, "offline" );
+    if (cpu < _countof( sysblk.cpulock ))
+    {
+        obtain_lock( &sysblk.cpulock[ cpu ] );
+        if (IS_CPU_ONLINE( cpu ))
+        {
+            REGS* regs = sysblk.regs[ cpu ];
+            /* This is the same observational CPU lock as Hercules's PSW
+             * panel command. It samples a running CPU without pausing it. */
+            arch = regs->loadstate ? sysblk.arch_mode : regs->arch_mode;
+            architecture = arch == ARCH_370_IDX ? "s370" :
+                           arch == ARCH_390_IDX ? "esa390" :
+                           arch == ARCH_900_IDX ? "zarchitecture" : NULL;
+            if (architecture)
+            {
+                copy_psw( regs, psw );
+                if (regs->cpustate == CPUSTATE_STOPPING)
+                    state = "stopping";
+                else if (WAITSTATE( &regs->psw ))
+                    state = IS_IC_DISABLED_WAIT_PSW( regs ) ? "disabled-wait" : "enabled-wait";
+                else if (regs->cpustate == CPUSTATE_STOPPED)
+                    state = sysblk.instbreak ? "instruction-step" : "stopped";
+
+                if (include_regs)
+                {
+                    for (i = 0; i < FMHOST_REG_COUNT; ++i)
+                    {
+                        general[ i ] = arch == ARCH_900_IDX ? regs->GR_G( i ) : regs->GR_L( i );
+                        control[ i ] = arch == ARCH_900_IDX ? regs->CR_G( i ) : regs->CR_L( i );
+                        if (arch != ARCH_370_IDX)
+                            access[ i ] = regs->AR( i );
+                    }
+                }
+            }
+            else
+                STRLCPY( data, "unavailable" );
+        }
+        release_lock( &sysblk.cpulock[ cpu ] );
+    }
+
+    if (architecture)
+    {
+        char hex[ sizeof( psw ) * 2 + 1 ];
+        size_t length = arch == ARCH_900_IDX ? sizeof( psw ) : 8;
+        static const char digits[] = "0123456789ABCDEF";
+        for (i = 0; i < length; ++i)
+        {
+            hex[ 2 * i ]     = digits[ psw[ i ] >> 4 ];
+            hex[ 2 * i + 1 ] = digits[ psw[ i ] & 0x0F ];
+        }
+        hex[ 2 * length ] = 0;
+        if (include_regs)
+        {
+            int width = arch == ARCH_900_IDX ? 16 : 8;
+            char general_hex[ FMHOST_REG_MAX_HEX + 1 ];
+            char control_hex[ FMHOST_REG_MAX_HEX + 1 ];
+            char access_hex[ FMHOST_REG_COUNT * 8 + 1 ] = "-";
+            fmhost_hex_bank( general_hex, general, width );
+            fmhost_hex_bank( control_hex, control, width );
+            if (arch != ARCH_370_IDX)
+                fmhost_hex_bank( access_hex, access, 8 );
+            MSGBUF( data, "%s %s %s " FMHOST_REG_FORMAT " %s %s %s",
+                architecture, state, hex, general_hex, control_hex, access_hex );
+        }
+        else
+            MSGBUF( data, "%s %s %s", architecture, state, hex );
+    }
+
+    fmhost_inspection_reply( FMHOST_PSW_PREFIX "%.*s %02X %s\n",
+        FMHOST_PSW_TOKEN_LENGTH, token, cpu, data );
+    return true;
 }
 
 /**********************************************/
@@ -88,6 +315,48 @@ void* kb_thread( void* argp )
 int main( int argc, char* argv[] )
 {
     int rc;
+#if !defined( _MSVC_ )
+    int output_fd;
+#endif
+
+#if defined( __APPLE__ )
+    if (argc == 2 && strcmp( argv[1], "--fmhost-loopback-capability" ) == 0)
+    {
+        bool (*enabled)(void) = (bool (*)(void)) dlsym(
+            RTLD_DEFAULT, "fmhost_tcpip_loopback_policy_enabled" );
+        if (!enabled || !enabled())
+            return EXIT_FAILURE;
+        return puts( "FMHOST_LOOPBACK_POLICY_V1" ) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
+#endif
+
+#if !defined( _MSVC_ )
+#if defined( __APPLE__ )
+    const char* managed_console = getenv( "FMHOST_TIMESTAMPED_CONSOLE" );
+    fmhost_timestamped_console = !isatty( STDOUT_FILENO ) && !isatty( STDERR_FILENO ) &&
+        managed_console && strcmp( managed_console, "1" ) == 0;
+#endif
+    if (fmhost_timestamped_console)
+        callback_output = stderr; // Share the console writer's stream lock.
+    else
+    {
+        /* The Unix logger redirects stdout during impl(). Preserve the
+           original destination to prevent a callback from feeding it. */
+        output_fd = dup( STDOUT_FILENO );
+        if (output_fd < 0)
+        {
+            perror( "herclin: dup stdout" );
+            return EXIT_FAILURE;
+        }
+        callback_output = fdopen( output_fd, "w" );
+        if (!callback_output)
+        {
+            perror( "herclin: fdopen stdout" );
+            close( output_fd );
+            return EXIT_FAILURE;
+        }
+    }
+#endif
 
     /*****************************************/
     /* COMMANDHANDLER is the function type   */
@@ -113,8 +382,13 @@ int main( int argc, char* argv[] )
     /******************************************/
     /* Initialize the HERCULE Engine          */
     /******************************************/
-    if ((rc = impl( argc, argv )) == 0)
+    /* Informational options can succeed before engine/thread initialization.
+       Enter the client loop only after a configuration has been processed. */
+    if ((rc = impl( argc, argv )) == 0 && sysblk.config_processed)
     {
+        const char* fmhost_inspection = getenv( "FMHOST_PROCESSOR_INSPECTION" );
+        const bool fmhost_inspection_enabled = fmhost_inspection &&
+            strcmp( fmhost_inspection, "1" ) == 0;
         sysblk.panel_init = 1;
         sysblk.herclin = 1;
 
@@ -156,6 +430,21 @@ int main( int argc, char* argv[] )
 
         obtain_lock( &kb_lock );
         {
+            if (fmhost_inspection_enabled)
+            {
+                fmhost_inspection_reply( FMHOST_PSW_PREFIX "READY\n"
+                    FMHOST_PSW_PREFIX FMHOST_REG_FORMAT "\n"
+                    FMHOST_DEVICE_PREFIX "READY\n"
+                    FMHOST_DEVICE_DETAIL_PREFIX "READY\n"
+                    FMHOST_RATES_PREFIX "READY\n"
+                    FMHOST_STORAGE_PREFIX "READY\n"
+                    FMHOST_DISASSEMBLY_PREFIX "READY\n"
+                    FMHOST_EXECUTION_PREFIX "READY\n"
+                    FMHOST_TAPE_READY );
+                fmhost_inspection_reply( "FMHOSTMACHINE1 %u %"PRIu64"\n",
+                    (unsigned) sysblk.cpus, (uint64_t) sysblk.mainsize );
+                fmhost_exec_context_ready();
+            }
             while (!hercules_has_exited)
             {
                 /* Request more keyboard data */
@@ -179,7 +468,12 @@ int main( int argc, char* argv[] )
                 }
 
                 /* Process keyboard data */
-                if (!hercules_has_exited)
+                if (!hercules_has_exited &&
+                    !(fmhost_inspection_enabled &&
+                        (fmhost_inspect_psw( cmd ) || fmhost_inspect_devices( cmd ) || fmhost_inspect_rates( cmd ) ||
+                            fmhost_inspect_storage( cmd ) || fmhost_inspect_disassembly( cmd ) ||
+                            fmhost_execute_debugger( cmd ) ||
+                            fmhost_change_tape( cmd ) || fmhost_vtam_terminal( cmd, process_command ))))
                     process_command( cmd );
             }
         }
@@ -188,5 +482,9 @@ int main( int argc, char* argv[] )
         sysblk.panel_init = 0;
     }
 
+#if !defined( _MSVC_ )
+    if (callback_output != stderr)
+        fclose( callback_output );
+#endif
     return rc;
 }

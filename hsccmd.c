@@ -67,6 +67,7 @@ DISABLE_GCC_UNUSED_FUNCTION_WARNING;
 #include "qeth.h"
 #include "cckddasd.h"
 #include "inline.h"
+#include "fmhost_break_scope.h"
 
 //-------------------------------------------------------------------
 //                      ARCH_DEP() code
@@ -1313,6 +1314,9 @@ int g_cmd(int argc, char *argv[], char *cmdline)
     if ( argc == 1 )
     {
         OBTAIN_INTLOCK(NULL);
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+        fmhost_core_release_break();
+#endif
         sysblk.instbreak = 0;
         SET_IC_TRACE;
         for (i = 0; i < sysblk.hicpu; i++)

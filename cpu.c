@@ -43,6 +43,7 @@
 #include "hercules.h"
 #include "opcode.h"
 #include "inline.h"
+#include "fmhost_break_scope.h"
 
 /*-------------------------------------------------------------------*/
 /*   ARCH_DEP section: compiled multiple times, once for each arch.  */
@@ -69,6 +70,10 @@
     #define   FWD_REFS
   static void  CPU_Wait( REGS* regs );
   static void* cpu_uninit( int cpu, REGS* regs );
+  #if defined( FMHOST_CORE_BREAK_CONTEXT )
+    /* Upper half: panel ownership epoch. Lower half: current Host scope. */
+    static U64 fmhost_break_control;
+  #endif
 #endif
 
 /*-------------------------------------------------------------------*/
@@ -2189,6 +2194,25 @@ enter_txf_slower_loop:
 /*-------------------------------------------------------------------*/
 /* Process Trace                                                     */
 /*-------------------------------------------------------------------*/
+static bool ARCH_DEP( trace_step_matches )( REGS* regs )
+{
+    if (!CPU_STEPPING( regs, 0 ) ||
+        (sysblk.breakasid && regs->CR_LHL(4) != sysblk.breakasid))
+        return false;
+
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+    U32 scope = (U32) __atomic_load_n( &fmhost_break_control, __ATOMIC_RELAXED );
+    if (scope != FMHOST_BREAK_ANY)
+      #if __GEN_ARCH == 370
+        return regs->host && regs->cpuad == 0 && sysblk.maxcpu == 1 &&
+            sysblk.config_mask == 1 && FMHOST_370_BREAK_SCOPE( regs ) == scope;
+      #else
+        return false;
+      #endif
+#endif
+    return true;
+}
+
 void ARCH_DEP( process_trace )( REGS* regs, BYTE* dest )
 {
     bool shouldtrace = false;           /* true == Trace instruction */
@@ -2197,16 +2221,7 @@ void ARCH_DEP( process_trace )( REGS* regs, BYTE* dest )
     shouldtrace = CPU_TRACING( regs, 0 );
 
     /* Test for step */
-    regs->stepping = CPU_STEPPING( regs, 0 );
-
-    if (regs->stepping)
-    {
-        if (sysblk.breakasid)
-        {
-            if (regs->CR_LHL(4) != sysblk.breakasid)
-                regs->stepping = false;
-        }
-    }
+    regs->stepping = ARCH_DEP( trace_step_matches )( regs );
 
     /* Display the instruction */
     if (shouldtrace || regs->stepping)
@@ -2220,6 +2235,16 @@ void ARCH_DEP( process_trace )( REGS* regs, BYTE* dest )
 
         OBTAIN_INTLOCK( hostregs );
         {
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+            /* A panel or Host command may have changed the stop while this
+             * CPU was waiting for the interrupt lock. */
+            if (!ARCH_DEP( trace_step_matches )( regs ))
+            {
+                regs->stepping = false;
+                RELEASE_INTLOCK( hostregs );
+                return;
+            }
+#endif
             hostregs->waittod = host_tod();
 
             /* The CPU timer is not decremented for a CPU that is in
@@ -2302,6 +2327,31 @@ void ARCH_DEP( process_trace )( REGS* regs, BYTE* dest )
 /* to its proper value for the architecture. YOU HAVE BEEN WARNED.   */
 /*                                                                   */
 /*********************************************************************/
+
+#if defined( FMHOST_CORE_BREAK_CONTEXT )
+DLL_EXPORT U32 fmhost_core_break_epoch( void )
+{
+    return (U32) (__atomic_load_n( &fmhost_break_control, __ATOMIC_RELAXED ) >> 32);
+}
+
+DLL_EXPORT bool fmhost_core_set_break_scope( U32 epoch, U32 scope )
+{
+    U64 prior = __atomic_load_n( &fmhost_break_control, __ATOMIC_RELAXED );
+    return (U32) (prior >> 32) == epoch &&
+        __atomic_compare_exchange_n( &fmhost_break_control, &prior,
+            ((U64) epoch << 32) | scope, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED );
+}
+
+void fmhost_core_release_break( void )
+{
+    U64 prior = __atomic_load_n( &fmhost_break_control, __ATOMIC_RELAXED );
+    U64 next;
+    do
+        next = ((prior >> 32) + 1) << 32;
+    while (!__atomic_compare_exchange_n( &fmhost_break_control, &prior,
+        next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED ));
+}
+#endif
 
 /*-------------------------------------------------------------------*/
 /* run_cpu jump table -- used by the below "cpu_thread" function to  */
