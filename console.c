@@ -41,6 +41,9 @@
 #include "sr.h"
 #include "cnsllogo.h"
 #include "hexdumpe.h"
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 
 /*-------------------------------------------------------------------*/
 /*                 Tweakable build constants                         */
@@ -2941,8 +2944,10 @@ size_t                  logoheight;     /* Logo file number of lines */
     memset( &client, 0, sizeof( client ));
     namelen = sizeof( client );
     rc = getpeername( csock, (struct sockaddr*) &client, &namelen );
+#if defined(__APPLE__)
     const bool local_peer = rc == 0 && client.sin_family == AF_INET
         && ntohl( client.sin_addr.s_addr ) == INADDR_LOOPBACK;
+#endif
 
     // "%s COMM: received connection from %s"
     clientip = strdup( inet_ntoa( client.sin_addr ));
@@ -3256,14 +3261,17 @@ size_t                  logoheight;     /* Logo file number of lines */
 
     if (tn->fmhost_waiting_vtam)
     {
-        /* Emit private endpoint evidence before the existing sign-on frame.
-           A requesting Host matches the exact TCP socket, not the logo. */
+#if defined(__APPLE__)
+        /* The continuous clock brackets the assignment inside the client's
+           TCP connection, even if a local port is later reused. */
         const char* bindings = getenv("FMHOST_TERMINAL_BINDINGS");
         const unsigned int peer_port = ntohs( client.sin_port );
         if (local_peer && peer_port != 0 && bindings && strcmp(bindings, "1") == 0)
-            LOGMSG("FMHOST32703 %04X %"PRIu32" %u\nFMHOST32701 %04X %"PRIu32"\n",
-                   dev->devnum, tn->fmhost_connection, peer_port, dev->devnum, tn->fmhost_connection);
+            LOGMSG("FMHOST32703 %04X %"PRIu32" %u %"PRIu64"\nFMHOST32701 %04X %"PRIu32"\n",
+                   dev->devnum, tn->fmhost_connection, peer_port, mach_continuous_time(),
+                   dev->devnum, tn->fmhost_connection);
         else
+#endif
             LOGMSG("FMHOST32701 %04X %"PRIu32"\n", dev->devnum, tn->fmhost_connection);
     }
     else if (tn->devclass == 'D')
