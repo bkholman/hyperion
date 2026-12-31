@@ -3911,6 +3911,12 @@ BYTE            buf2[65536];            /* Null track buffer         */
     if (dev->cckd64)
         return cckd64_check_null_trk( dev, buf, trk, len );
 
+    /* write_trkimg can receive an already compressed track whose
+       stored length happens to equal a null track's uncompressed size.
+       Preserve the image and any previously encoded null marker. */
+    if (len <= CKD_NULLTRK_FMTMAX || (buf[0] & CCKD_COMPRESS_MASK) != CCKD_COMPRESS_NONE)
+        return len;
+
     cckd = dev->cckd_ext;
     rc = len;
 
