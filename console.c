@@ -2856,6 +2856,14 @@ BYTE    buf[BUFLEN_1052];               /* Receive buffer            */
 /*-------------------------------------------------------------------*/
 /*               NEW CLIENT CONNECTION THREAD                        */
 /*-------------------------------------------------------------------*/
+enum { FMHOST_VTAM_FIRST = 0x00C0, FMHOST_VTAM_COUNT = 7 };
+
+static bool fmhost_vtam_user_device(const DEVBLK* dev)
+{
+    return dev->devtype == 0x3270 && SSID_TO_LCSS(dev->ssid) == 0
+        && dev->devnum >= FMHOST_VTAM_FIRST && dev->devnum < FMHOST_VTAM_FIRST + FMHOST_VTAM_COUNT;
+}
+
 static void* connect_client (void* pArg)
 {
 TELNET                 *tn;             /* Telnet Control Block      */
@@ -3001,9 +3009,47 @@ size_t                  logoheight;     /* Logo file number of lines */
         return NULL;
     }
 
-    /* Look for an available console device */
-    for (dev = sysblk.firstdev; dev != NULL; dev = dev->nextdev)
+    const char* direct_tso = getenv("FMHOST_DIRECT_TSO");
+    bool managed_tso = direct_tso && strcmp(direct_tso, "1") == 0;
+    bool use_vtam_pool = managed_tso && tn->devclass == 'D' && !tn->sysg
+        && tn->devnum == 0xFFFF && !tn->tgroup[0];
+    DEVBLK* preferred[FMHOST_VTAM_COUNT] = { NULL };
+    DEVBLK* cursor = sysblk.firstdev;
+    unsigned int slot = FMHOST_VTAM_COUNT;
+    bool claimed = false;
+
+    if (use_vtam_pool)
     {
+        /* A closed socket can still have a signed-in VTAM session. Give an
+           unpinned client a fresh terminal before considering a recently used
+           one. The listener assigns connection numbers in arrival order. */
+        unsigned int start = (tn->fmhost_connection - 1) % FMHOST_VTAM_COUNT;
+        for (dev = sysblk.firstdev; dev; dev = dev->nextdev)
+            if (dev->allocated && fmhost_vtam_user_device(dev))
+            {
+                unsigned int offset = dev->devnum - FMHOST_VTAM_FIRST;
+                preferred[(offset + FMHOST_VTAM_COUNT - start) % FMHOST_VTAM_COUNT] = dev;
+            }
+        slot = 0;
+    }
+
+    /* Look for an available console device, retaining the normal order for
+       explicit device/group requests and other emulated guests. */
+    while (slot < FMHOST_VTAM_COUNT || cursor)
+    {
+        if (slot < FMHOST_VTAM_COUNT)
+        {
+            dev = preferred[slot++];
+            if (!dev)
+                continue;
+        }
+        else
+        {
+            dev = cursor;
+            cursor = cursor->nextdev;
+            if (use_vtam_pool && fmhost_vtam_user_device(dev))
+                continue;
+        }
         if (sysblk.sysgport)
         {
             /* Loop if they want the SYSG device and this isn't it,
@@ -3017,6 +3063,11 @@ size_t                  logoheight;     /* Logo file number of lines */
 
         /* Loop if the device is invalid */
         if ( !dev->allocated )
+            continue;
+
+        /* The optional MainOS LAN listener serves only the managed VTAM
+           user terminals. Other groups and the operator console stay local. */
+        if (tn->fmhost_lan && (tn->devclass != 'D' || !fmhost_vtam_user_device(dev)))
             continue;
 
         /* Loop if non-matching device type */
@@ -3069,6 +3120,8 @@ size_t                  logoheight;     /* Logo file number of lines */
             /* Claim this device for the client */
             tn->dev = dev;      /* tn  -->  dev */
             dev->tn = tn;       /* tn  <--  dev */
+            tn->fmhost_waiting_vtam = managed_tso
+                && fmhost_vtam_user_device(dev) && tn->devclass == 'D';
 
             STRLCPY( orig_cid, tn->clientid );
             MSGBUF( tn->clientid, "%1d:%04X", LCSS_DEVNUM );
@@ -3094,12 +3147,13 @@ size_t                  logoheight;     /* Logo file number of lines */
             dev->pending = dev->pcipending = dev->attnpending = 0;
         }
         RELEASE_DEVLOCK( dev );
+        claimed = true;
         break;
 
     } /* end for(dev) */
 
     /* Reject the connection if no available console device */
-    if (dev == NULL)
+    if (!claimed)
     {
         /* Build rejection message to log to HMC */
         if (tn->devnum == 0xFFFF)
@@ -3197,7 +3251,11 @@ size_t                  logoheight;     /* Logo file number of lines */
 
     logobfr = NULL;
 
-    if (tn->devclass == 'D')
+    if (tn->fmhost_waiting_vtam)
+    {
+        LOGMSG("FMHOST32701 %04X %"PRIu32"\n", dev->devnum, tn->fmhost_connection);
+    }
+    else if (tn->devclass == 'D')
     {
         /* Construct display terminal logo */
 
@@ -3345,7 +3403,7 @@ struct sockaddr_in    *server;          /* Server address structure  */
         rc = bind( lsock, (struct sockaddr*) server,
             sizeof( struct sockaddr_in ));
 
-        if (rc == 0 || HSO_errno != HSO_EADDRINUSE)
+        if (rc == 0 || HSO_errno != HSO_EADDRINUSE || strcmp(stmt, "FMHOST_LAN_CONSOLE") == 0)
             break;
 
         // "Waiting for port %u to become free for console connections"
@@ -3387,6 +3445,8 @@ static void* console_connection_handler( void* arg )
 int           rc = 0;                   /* Return code               */
 int           lsock;                    /* Console listening socket  */
 int           lsock2 = 0;               /* SYSG listening socket     */
+int           lansock = -1;
+struct in_addr lanaddr = {0}, lanmask = {0};
 int           csock;                    /* Socket for conversation   */
 bool          sysg = false;             /* SYSG port connection      */
 fd_set        readset;                  /* Read bit map for pselect  */
@@ -3421,6 +3481,27 @@ int prev_rlen3270;
        and create starting listening socket */
     curr_cnslport = strdup( sysblk.cnslport );
     lsock = get_listening_socket( "CNSLPORT", "", sysblk.cnslport );
+
+    const char* lan = getenv("FMHOST_LAN_CONSOLE");
+    const char* mask = getenv("FMHOST_LAN_NETMASK");
+    if (lan && mask)
+    {
+        const char* separator = strchr(lan, ':');
+        char address[INET_ADDRSTRLEN];
+        if (separator && separator - lan < (ptrdiff_t)sizeof(address))
+        {
+            size_t length = (size_t)(separator - lan);
+            memcpy(address, lan, length);
+            address[length] = '\0';
+            if (inet_pton(AF_INET, address, &lanaddr) == 1 && lanaddr.s_addr
+                && inet_pton(AF_INET, mask, &lanmask) == 1 && lanmask.s_addr)
+                lansock = get_listening_socket("FMHOST_LAN_CONSOLE", "MainOS LAN ", lan);
+        }
+        if (lansock < 0)
+            LOGMSG("FMHOSTLAN1 FAILED\n");
+        else
+            LOGMSG("FMHOSTLAN1 %s\n", lan);
+    }
 
     if (sysblk.sysgport)
     {
@@ -3470,14 +3551,19 @@ int prev_rlen3270;
             /* Initialize the pselect parameters */
             FD_ZERO( &readset );
 
-            FD_SET( lsock, &readset );  // (normal local 3270 devices)
+            if (lsock >= 0) FD_SET( lsock, &readset ); // (normal local 3270 devices)
             maxfd = lsock;              // (normal local 3270 devices)
 
             /* If SYSGPORT defined and SYSG not connected yet... */
-            if (lsock2 && sysblk.sysgdev && !sysblk.sysgdev->connected)
+            if (lsock2 > 0 && sysblk.sysgdev && !sysblk.sysgdev->connected)
             {
                 FD_SET( lsock2, &readset );     // (add SYSG port too)
                 maxfd = MAX( lsock, lsock2 );   // (then adjust maxfd)
+            }
+            if (lansock >= 0)
+            {
+                FD_SET(lansock, &readset);
+                maxfd = MAX(maxfd, lansock);
             }
 
             SUPPORT_WAKEUP_CONSOLE_SELECT_VIA_PIPE( maxfd, &readset );
@@ -3639,13 +3725,25 @@ int prev_rlen3270;
         } /* end log pselect error */
 
         /* Accept incoming client connections */
-        if (0
-            || (lsock2 && FD_ISSET( lsock2, &readset ))
-            || FD_ISSET( lsock,  &readset )
-        )
+        bool lan_client = lansock >= 0 && FD_ISSET(lansock, &readset);
+        if (lan_client || (lsock2 > 0 && FD_ISSET(lsock2, &readset))
+            || (lsock >= 0 && FD_ISSET(lsock, &readset)))
         {
             /* Accept a connection and create conversation socket */
-            if (lsock2 && FD_ISSET( lsock2, &readset ))
+            if (lan_client)
+            {
+                struct sockaddr_in peer;
+                socklen_t peerlen = sizeof(peer);
+                csock = accept(lansock, (struct sockaddr*)&peer, &peerlen);
+                sysg = false;
+                if (csock >= 0 && (peerlen < sizeof(peer) || peer.sin_family != AF_INET
+                    || (peer.sin_addr.s_addr & lanmask.s_addr) != (lanaddr.s_addr & lanmask.s_addr)))
+                {
+                    close_socket(csock);
+                    continue;
+                }
+            }
+            else if (lsock2 > 0 && FD_ISSET( lsock2, &readset ))
             {
                 csock = accept( lsock2, NULL, NULL );
                 sysg = true;
@@ -3713,7 +3811,9 @@ int prev_rlen3270;
                 static U32 clid = 0;
                 tn->csock = csock;
                 tn->sysg  = sysg;
-                MSGBUF( tn->clientid, "client %u", clid++ );
+                tn->fmhost_lan = lan_client;
+                tn->fmhost_connection = ++clid;
+                MSGBUF( tn->clientid, "client %u", clid );
 
                 /* Initialize libtelnet package */
                 tn->ctl = telnet_init( telnet_opts,
@@ -3840,6 +3940,12 @@ int prev_rlen3270;
                         while ((unitstat == 0) && dev->rlen3270);
 
                     dev->readpending = 3;
+                    if (dev->tn->fmhost_waiting_vtam)
+                    {
+                        dev->rlen3270 = 0;
+                        dev->readpending = 0;
+                        dev->tn->got_eor = FALSE;
+                    }
                 }
                 else
                 {
@@ -3890,6 +3996,7 @@ int prev_rlen3270;
 
     free( curr_cnslport );
     free( curr_sysgport );
+    if (lansock >= 0) close_socket(lansock);
 
     /* Initialize scan flags */
     scan_complete = TRUE;
@@ -4093,6 +4200,18 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
     /*---------------------------------------------------------------*/
     /* All write commands, and the EAU control command, come here    */
     /*---------------------------------------------------------------*/
+        /* Discard output from an earlier guest session until VTAM has
+           deactivated the terminal. The first new display comes from VTAM. */
+        OBTAIN_DEVLOCK(dev);
+        bool waiting_vtam = dev->tn && dev->tn->fmhost_waiting_vtam;
+        RELEASE_DEVLOCK(dev);
+        if (waiting_vtam)
+        {
+            *residual = 0;
+            *unitstat = CSW_CE | CSW_DE;
+            break;
+        }
+
         /* Initialize the data length */
         len = 0;
 

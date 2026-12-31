@@ -115,14 +115,15 @@ enum CTCE_Sok_Use
 // ====================================================================
 
 static int      CTCT_Init( DEVBLK *dev, int argc, char *argv[] );
+static int      CTCT_Close( DEVBLK *dev );
 
 static void     CTCT_Read( DEVBLK* pDEVBLK,   CCWC  sCount,
                            BYTE*   pIOBuf,    BYTE* pUnitStat,
-                           CCWC*   pResidual, BYTE* pMore );
+                           CCWC*   pResidual, BYTE* pMore, int socketfd, bool managed );
 
 static void     CTCT_Write( DEVBLK* pDEVBLK,   CCWC  sCount,
                             BYTE*   pIOBuf,    BYTE* pUnitStat,
-                            CCWC*   pResidual );
+                            CCWC*   pResidual, int socketfd );
 
 static void*    CTCT_ListenThread( void* argp );
 
@@ -184,6 +185,17 @@ typedef struct _CTCG_PARMBLK
     DEVBLK*             dev;
 }
 CTCG_PARMBLK;
+
+#if defined(__APPLE__)
+typedef struct _CTCT_LOOPBACK
+{
+    DEVBLK* dev;
+    int listener;
+    int connection;
+    U16 peer_port;
+}
+CTCT_LOOPBACK;
+#endif
 
 // --------------------------------------------------------------------
 // CTCE Send-Receive Socket Prefix at the start of the DEVBLK buf
@@ -657,7 +669,7 @@ DEVHND ctct_device_hndinfo =
 {
         &CTCT_Init,                    /* Device Initialization      */
         &CTCX_ExecuteCCW,              /* Device CCW execute         */
-        &CTCX_Close,                   /* Device Close               */
+        &CTCT_Close,                   /* Device Close               */
         &CTCX_Query,                   /* Device Query               */
         NULL,                          /* Device Extended Query      */
         NULL,                          /* Device Start channel pgm   */
@@ -757,6 +769,53 @@ int  CTCX_Close( DEVBLK* pDEVBLK )
     return 0;
 }
 
+// The device lock protects the managed listener and connection. The
+// listener thread owns its state and a separate descriptor so detach
+// can wake it without joining a thread that may need the device lock.
+static int CTCT_Close( DEVBLK* dev )
+{
+#if defined(__APPLE__)
+    CTCT_LOOPBACK* listener = dev->dev_data;
+    if( listener )
+    {
+        dev->dev_data = NULL;
+        shutdown( dev->fd, SHUT_RDWR );
+        if( listener->connection >= 0 )
+        {
+            shutdown( listener->connection, SHUT_RDWR );
+            close_socket( listener->connection );
+        }
+    }
+#endif
+    return CTCX_Close( dev );
+}
+
+static int CTCT_TransferSocket( DEVBLK* dev, bool* managed )
+{
+    int socketfd;
+    *managed = false;
+#if defined(__APPLE__)
+    OBTAIN_DEVLOCK( dev );
+    CTCT_LOOPBACK* listener = dev->dev_data;
+    if( listener )
+    {
+        *managed = true;
+        socketfd = listener->connection < 0 ? -1 : dup( listener->connection );
+        if( socketfd >= FD_SETSIZE )
+        {
+            close_socket( socketfd );
+            socketfd = -1;
+        }
+    }
+    else
+        socketfd = dev->fd;
+    RELEASE_DEVLOCK( dev );
+#else
+    socketfd = dev->fd;
+#endif
+    return socketfd;
+}
+
 // -------------------------------------------------------------------
 // Execute a Channel Command Word (Generic)
 // -------------------------------------------------------------------
@@ -809,6 +868,7 @@ void  CTCX_ExecuteCCW( DEVBLK* pDEVBLK, BYTE  bCode,
     switch (bOpCode)
     {
     case 0x01:  // 0MMMMM01  WRITE
+    {
         //------------------------------------------------------------
         // WRITE
         //------------------------------------------------------------
@@ -824,10 +884,23 @@ void  CTCX_ExecuteCCW( DEVBLK* pDEVBLK, BYTE  bCode,
         switch( pDEVBLK->ctctype )
         {
         case CTC_CTCT:
-            CTCT_Write( pDEVBLK, sCount, pIOBuf, pUnitStat, pResidual );
+        {
+            bool managed;
+            int socketfd = CTCT_TransferSocket( pDEVBLK, &managed );
+            if( socketfd < 0 )
+            {
+                pDEVBLK->sense[0] = SENSE_IR;
+                *pUnitStat = CSW_CE | CSW_DE | CSW_UC;
+                break;
+            }
+            CTCT_Write( pDEVBLK, sCount, pIOBuf, pUnitStat, pResidual, socketfd );
+            if( managed )
+                close_socket( socketfd );
             break;
         }
+        }
         break;
+    }
 
     case 0x81:  // 1MMMMM01  WEOF
         //------------------------------------------------------------
@@ -848,8 +921,20 @@ void  CTCX_ExecuteCCW( DEVBLK* pDEVBLK, BYTE  bCode,
         switch( pDEVBLK->ctctype )
         {
         case CTC_CTCT:
-            CTCT_Read( pDEVBLK, sCount, pIOBuf, pUnitStat, pResidual, pMore );
+        {
+            bool managed;
+            int socketfd = CTCT_TransferSocket( pDEVBLK, &managed );
+            if( socketfd < 0 )
+            {
+                pDEVBLK->sense[0] = SENSE_IR;
+                *pUnitStat = CSW_CE | CSW_DE | CSW_UC;
+                break;
+            }
+            CTCT_Read( pDEVBLK, sCount, pIOBuf, pUnitStat, pResidual, pMore, socketfd, managed );
+            if( managed )
+                close_socket( socketfd );
             break;
+        }
         }
         break;
 
@@ -990,6 +1075,119 @@ void  CTCX_ExecuteCCW( DEVBLK* pDEVBLK, BYTE  bCode,
 // CTCT Support
 // ====================================================================
 
+#if defined(__APPLE__)
+static void* CTCT_LoopbackThread( void* argument )
+{
+    CTCT_LOOPBACK* state = argument;
+    DEVBLK* dev = state->dev;
+    struct pollfd ready = { state->listener, POLLIN, 0 };
+
+    for( ;; )
+    {
+        int result = poll( &ready, 1, 250 );
+        OBTAIN_DEVLOCK( dev );
+        if( dev->dev_data != state )
+        {
+            RELEASE_DEVLOCK( dev );
+            break;
+        }
+        if( state->connection >= 0 )
+        {
+            BYTE pending;
+            int status = (int) recv( state->connection, &pending, 1, MSG_PEEK | MSG_DONTWAIT );
+            if( status == 0 || (status < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) )
+            {
+                shutdown( state->connection, SHUT_RDWR );
+                close_socket( state->connection );
+                state->connection = -1;
+            }
+        }
+        if( result > 0 && ready.revents & POLLIN )
+        {
+            struct sockaddr_in peer;
+            socklen_t length = sizeof( peer );
+            int connection = accept( state->listener, (struct sockaddr*)&peer, &length );
+            if( connection >= 0 )
+            {
+                int no_signal = 1;
+                if( peer.sin_family != AF_INET || peer.sin_addr.s_addr != htonl( INADDR_LOOPBACK ) ||
+                    peer.sin_port != state->peer_port ||
+                    setsockopt( connection, SOL_SOCKET, SO_NOSIGPIPE, &no_signal, sizeof( no_signal ) ) != 0 ||
+                    fcntl( connection, F_SETFL, 0 ) < 0 )
+                    close_socket( connection );
+                else
+                {
+                    if( state->connection >= 0 )
+                    {
+                        shutdown( state->connection, SHUT_RDWR );
+                        close_socket( state->connection );
+                    }
+                    state->connection = connection;
+                }
+            }
+        }
+        RELEASE_DEVLOCK( dev );
+    }
+
+    close_socket( state->listener );
+    free( state );
+    return NULL;
+}
+
+static int CTCT_StartLoopback( DEVBLK* dev, U16 local_port, U16 peer_port )
+{
+    struct sockaddr_in address = { 0 };
+    CTCT_LOOPBACK* state = calloc( 1, sizeof( *state ) );
+    int listener = -1;
+    int reusable = 1;
+    TID thread;
+    int result;
+
+    if( !state )
+        goto unavailable;
+    listener = socket( AF_INET, SOCK_STREAM, 0 );
+    if( listener < 0 )
+        goto unavailable;
+    address.sin_family = AF_INET;
+    address.sin_port = htons( local_port );
+    address.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+    if( fcntl( listener, F_SETFL, O_NONBLOCK ) < 0 ||
+        setsockopt( listener, SOL_SOCKET, SO_REUSEADDR, &reusable, sizeof( reusable ) ) != 0 ||
+        bind( listener, (struct sockaddr*)&address, sizeof( address ) ) != 0 ||
+        listen( listener, 1 ) != 0 )
+        goto unavailable;
+    dev->fd = dup( listener );
+    if( dev->fd < 0 )
+        goto unavailable;
+    state->dev = dev;
+    state->listener = listener;
+    state->connection = -1;
+    state->peer_port = htons( peer_port );
+    dev->dev_data = state;
+    MSGBUF( dev->filename, "127.0.0.1:%u", peer_port );
+    result = create_thread( &thread, DETACHED, CTCT_LoopbackThread, state, "CTCT loopback listener" );
+    if( result != 0 )
+    {
+        dev->dev_data = NULL;
+        CTCX_Close( dev );
+        WRMSG( HHC00102, "E", strerror( result ) );
+        close_socket( listener );
+        free( state );
+        return 0;
+    }
+    return 0;
+
+unavailable:
+    // A debugger port conflict leaves the optional device disconnected.
+    // It must never interfere with IPL or fall back to a wildcard listener.
+    WRMSG( HHC00900, "E", SSID_TO_LCSS(dev->ssid), dev->devnum, "CTC", "loopback listener", strerror( errno ) );
+    if( listener >= 0 )
+        close_socket( listener );
+    free( state );
+    return 0;
+}
+#endif
+
 //
 // CTCT_Init
 //
@@ -1010,6 +1208,14 @@ static int  CTCT_Init( DEVBLK *dev, int argc, char *argv[] )
     TID            tid;                // Thread ID for server
     CTCG_PARMBLK   parm;               // Parameters for the server
     char           address[20]="";     // temp space for IP address
+    bool           managed = false;
+
+#if defined(__APPLE__)
+    managed = argc == 5 && strcmp( argv[4], "FMHOST_LOOPBACK" ) == 0;
+    if( dev->reinit && dev->dev_data )
+        CTCT_Close( dev );
+    dev->dev_data = NULL;
+#endif
 
     dev->devtype = 0x3088;
 
@@ -1020,7 +1226,7 @@ static int  CTCT_Init( DEVBLK *dev, int argc, char *argv[] )
     SetSIDInfo( dev, 0x3088, 0x08, 0x3088, 0x01 );
 
     // Check for correct number of arguments
-    if (argc != 4)
+    if (argc != 4 && !managed)
     {
         WRMSG (HHC00915, "E", SSID_TO_LCSS(dev->ssid), dev->devnum, "CTC");
         return -1;
@@ -1040,6 +1246,12 @@ static int  CTCT_Init( DEVBLK *dev, int argc, char *argv[] )
     // The second argument is the IP address or hostname of the
     // remote side of the point-to-point link
     remaddr = *argv++;
+
+    if( managed && strcmp( remaddr, "127.0.0.1" ) != 0 )
+    {
+        WRMSG(HHC00916, "E", SSID_TO_LCSS(dev->ssid), dev->devnum, "CTC", "loopback address", remaddr);
+        return -1;
+    }
 
     if (!inet_aton( remaddr, &ipaddr ))
     {
@@ -1082,6 +1294,11 @@ static int  CTCT_Init( DEVBLK *dev, int argc, char *argv[] )
 
     // Set the device buffer size equal to the MTU size
     dev->bufsize = mtu;
+
+#if defined(__APPLE__)
+    if( managed )
+        return CTCT_StartLoopback( dev, lport, rport );
+#endif
 
     // Initialize the file descriptor for the socket connection
 
@@ -1201,7 +1418,7 @@ static int  CTCT_Init( DEVBLK *dev, int argc, char *argv[] )
 
 static void  CTCT_Write( DEVBLK* pDEVBLK,   CCWC  sCount,
                          BYTE*   pIOBuf,    BYTE* pUnitStat,
-                         CCWC*   pResidual )
+                         CCWC*   pResidual, int socketfd )
 {
     PCTCIHDR   pFrame;                  // -> Frame header
     PCTCISEG   pSegment;                // -> Segment in buffer
@@ -1310,7 +1527,7 @@ static void  CTCT_Write( DEVBLK* pDEVBLK,   CCWC  sCount,
         }
 
         // Write the IP packet
-        rc = write_socket( pDEVBLK->fd, pSegment->bData, sDataLen );
+        rc = write_socket( socketfd, pSegment->bData, sDataLen );
 
         if( rc < 0 )
         {
@@ -1345,7 +1562,7 @@ static void  CTCT_Write( DEVBLK* pDEVBLK,   CCWC  sCount,
 
 static void  CTCT_Read( DEVBLK* pDEVBLK,   CCWC  sCount,
                         BYTE*   pIOBuf,    BYTE* pUnitStat,
-                        CCWC*   pResidual, BYTE* pMore )
+                        CCWC*   pResidual, BYTE* pMore, int socketfd, bool managed )
 {
     PCTCIHDR    pFrame   = NULL;       // -> Frame header
     PCTCISEG    pSegment = NULL;       // -> Segment in buffer
@@ -1353,17 +1570,17 @@ static void  CTCT_Read( DEVBLK* pDEVBLK,   CCWC  sCount,
     int         iRetVal;               // Return code from 'select'
     int         iLength  = 0;
 
-    static struct timeval tv;          // Timeout time for 'select'
+    struct timeval tv;                 // Timeout time for 'select'
 
 
     // Limit how long we should wait for data to come in
     FD_ZERO( &rfds );
-    FD_SET( pDEVBLK->fd, &rfds );
+    FD_SET( socketfd, &rfds );
 
     tv.tv_sec  = DEF_NET_READ_TIMEOUT_SECS;
     tv.tv_usec = 0;
 
-    iRetVal = select( pDEVBLK->fd + 1, &rfds, NULL, NULL, &tv );
+    iRetVal = select( socketfd + 1, &rfds, NULL, NULL, &tv );
 
     switch( iRetVal )
     {
@@ -1388,7 +1605,14 @@ static void  CTCT_Read( DEVBLK* pDEVBLK,   CCWC  sCount,
     }
 
     // Read an IP packet from the TUN device
-    iLength = read_socket( pDEVBLK->fd, pDEVBLK->buf, pDEVBLK->bufsize );
+    iLength = read_socket( socketfd, pDEVBLK->buf, pDEVBLK->bufsize );
+
+    if( managed && iLength == 0 )
+    {
+        pDEVBLK->sense[0] = SENSE_IR;
+        *pUnitStat = CSW_CE | CSW_DE | CSW_UC;
+        return;
+    }
 
     // Check for other error condition
     if( iLength < 0 )

@@ -57,6 +57,39 @@
 
 #include "tcpip.h"
 
+DLL_EXPORT bool fmhost_tcpip_loopback_policy_enabled (void)
+{
+    const char* mode = getenv ("FMHOST_TCPIP_LOOPBACK_ONLY");
+    return mode && strcmp (mode, "1") == 0;
+}
+
+static bool guest_ipv4_loopback (int family, u_int address)
+{
+    return family == AF_INET && (address & 0xff000000U) == 0x7f000000U;
+}
+
+/* Resolve only names whose IPv4 addresses are known without consulting DNS. */
+static u_int guest_loopback_hostname (const talk* request)
+{
+    char name[sizeof ("255.255.255.255")];
+    struct in_addr address;
+    u_int length;
+
+    for (length = 0; length < request->len_in; length++) {
+        unsigned char byte = DCCebcdic_to_ascii [(unsigned char) request->buffer_in [length]];
+        if (!byte || byte == ' ') break;
+        if (length == sizeof (name) - 1) return 0;
+        name [length] = byte;
+    }
+    name [length] = 0;
+
+    if (strcasecmp (name, "localhost") == 0) return INADDR_LOOPBACK;
+    if (inet_pton (AF_INET, name, &address) == 1 &&
+        guest_ipv4_loopback (AF_INET, ntohl (address.s_addr)))
+        return ntohl (address.s_addr);
+    return 0;
+}
+
 static u_int find_slot ( U_LONG_PTR address ) {
     u_int  i;
     i = 0;
@@ -241,6 +274,8 @@ static u_int  check_not_sock (u_int  s, talk_ptr t) {
 }
 
 static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
+    const bool loopback_only = fmhost_tcpip_loopback_policy_enabled ();
+    const char* hostname;
     int    i;
     socklen_t  isock;
     int    k;
@@ -276,6 +311,12 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
     case 4:  /* GETHOSTBYNAME */
 
+        if (loopback_only) {
+            t->ret_cd = guest_loopback_hostname (t);
+            CerrGen = t->ret_cd ? 0 : hEHOSTUNREACH;
+            return;
+        }
+
         m = strlen (t->buffer_in);
         k = 0;
         while (m) {
@@ -303,6 +344,15 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
     case 5:  /* SOCKET */
 
+        i = aux1 >> 16; /* Family: eg. PF_INET */
+
+        if (loopback_only && (i != AF_INET || (aux1 & 0xFFFF) != SOCK_STREAM ||
+                              (aux2 && aux2 != IPPROTO_TCP))) {
+            CerrGen = i != AF_INET ? hEAFNOSUPPORT : hEPROTONOSUPPORT;
+            t->ret_cd = -1;
+            return;
+        }
+
         obtain_lock (&tcpip_lock);
 
         m = 1;
@@ -319,8 +369,6 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
             t->ret_cd = -1;
             return;  /* None available. */
         }
-
-        i = aux1 >> 16; /* Family: eg. PF_INET */
 
         if ((Ccom_han [m] = socket (i, (aux1 & 0xFFFF), aux2)) == INVALID_SOCKET) {
 
@@ -347,6 +395,19 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
         i = aux2 >> 16; /* Family */
 
         if (check_not_sock (m, t)) return;
+
+        /* MainOS HTTPD 4.5.1 binds to INADDR_ANY. Translate only its
+           configured port, only in managed mode with the loopback guard on. */
+        if (loopback_only && i == AF_INET && aux1 == INADDR_ANY && (aux2 & 0xffff) == 24831) {
+            const char* rest = getenv ("FMHOST_MAINOS_REST");
+            if (rest && strcmp (rest, "1") == 0) aux1 = INADDR_LOOPBACK;
+        }
+
+        if (loopback_only && !guest_ipv4_loopback (i, aux1)) {
+            Cerr [m] = hEADDRNOTAVAIL;
+            t->ret_cd = -1;
+            return;
+        }
 
 #if defined(__APPLE__)
         bzero ((LPSOCKADDR)&Clocal_adx, sizeof (Clocal_adx)); /* cleanup address */
@@ -377,7 +438,14 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
         if (check_not_sock (m, t)) return;
 
+        if (loopback_only && !guest_ipv4_loopback (i, aux1)) {
+            Cerr [m] = hEHOSTUNREACH;
+            t->ret_cd = -1;
+            return;
+        }
+
         /* set up socket */
+        if (loopback_only) memset (&Clocal_adx, 0, sizeof (Clocal_adx));
         Clocal_adx.sin_family = (short)(i & 0xFF);
 
         Clocal_adx.sin_addr.s_addr = htonl (aux1);
@@ -424,6 +492,18 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
     case 8:  /* LISTEN */
 
         if (check_not_sock (aux1, t)) return;
+
+        /* An unbound socket can otherwise listen on all host interfaces. */
+        if (loopback_only) {
+            isock = sizeof (Clocal_adx);
+            if (getsockname (Ccom_han [aux1], (LPSOCKADDR)&Clocal_adx, &isock) ||
+                isock < sizeof (Clocal_adx) || !Clocal_adx.sin_port ||
+                !guest_ipv4_loopback (Clocal_adx.sin_family, ntohl (Clocal_adx.sin_addr.s_addr))) {
+                Cerr [aux1] = hEADDRNOTAVAIL;
+                t->ret_cd = -1;
+                return;
+            }
+        }
 
         i = aux2;
         if (i == 0) i = SOMAXCONN;
@@ -492,6 +572,19 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
             t->ret_cd = -1;
             return;  /* ERROR */
+        }
+
+        if (loopback_only) {
+            memcpy (&Clocal_adx, &Slocal_adx, sizeof (Clocal_adx));
+            if (isock < sizeof (Clocal_adx) ||
+                !guest_ipv4_loopback (Clocal_adx.sin_family, ntohl (Clocal_adx.sin_addr.s_addr))) {
+                closesocket (Ccom_han [m]);
+                Ccom_han [m] = INVALID_SOCKET;
+                Cerr [aux1] = hEHOSTUNREACH;
+                release_lock (&tcpip_lock);
+                t->ret_cd = -1;
+                return;
+            }
         }
 
         Ccom_opn [m] = 1;
@@ -786,7 +879,20 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
             timeout.tv_sec = 0;
             timeout.tv_usec = 0;
 
-            i = select (Ccom_han [aux2 - 1] + 1,
+            /* Guest handles and native descriptors are reused independently.
+               The last guest handle need not hold the largest selected fd. */
+            int nfds = 0;
+#if !defined(_MSVC_)
+            for (i = 1; i < aux2 && i < Ccom; ++i) {
+                const SOCKET fd = Ccom_han [i];
+                if (fd >= nfds && fd < FD_SETSIZE &&
+                    (FD_ISSET (fd, (fd_set *)(Cselect [m]->ro)) ||
+                     FD_ISSET (fd, (fd_set *)(Cselect [m]->wo)) ||
+                     FD_ISSET (fd, (fd_set *)(Cselect [m]->eo))))
+                    nfds = fd + 1;
+            }
+#endif
+            i = select (nfds,
                         (fd_set *)(Cselect [m]->ro),
                         (fd_set *)(Cselect [m]->wo),
                         (fd_set *)(Cselect [m]->eo),
@@ -898,39 +1004,41 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
     case 18:  /* GETHOSTBYADDR */
 
-        isock = sizeof (Slocal_adx);
-        i = htonl (aux1);
-
-#ifdef _MSVC_
-        if ((hp = gethostbyaddr ((const char *) &i, isock, AF_INET)) == NULL) {
-#else
-        if ((hp = gethostbyaddr (&i, isock, AF_INET)) == NULL) {
-#endif
-
-            CerrGen = Get_errno ();
-
-            t->ret_cd = 0;
-            return;
-        } else {
-            if (!(t->ret_cd = strlen (hp->h_name) )) {
+        if (loopback_only) {
+            if (!guest_ipv4_loopback (AF_INET, aux1)) {
+                CerrGen = hEHOSTUNREACH;
                 t->ret_cd = 0;
                 return;
-            } else {
+            }
+            CerrGen = 0;
+            hostname = "localhost";
+        } else {
+            isock = sizeof (Slocal_adx);
+            i = htonl (aux1);
 
-                t->len_out = t->ret_cd;
-                t->buffer_out = (char *) malloc (t->len_out);
-                t->buffer_out_slot = find_slot ((U_LONG_PTR)&(t->buffer_out [0]));
-
-                m = t->ret_cd;
-                i = 0;
-                k = 0;
-                while (m) {
-                    t->buffer_out [k++] = DCCascii_to_ebcdic [(unsigned char)(hp->h_name [i++])];
-                    m--;
-                }
+#ifdef _MSVC_
+            hp = gethostbyaddr ((const char *) &i, isock, AF_INET);
+#else
+            hp = gethostbyaddr (&i, isock, AF_INET);
+#endif
+            if (!hp) {
+                CerrGen = Get_errno ();
+                t->ret_cd = 0;
                 return;
             }
+            hostname = hp->h_name;
         }
+
+        t->ret_cd = strlen (hostname);
+        if (t->ret_cd) {
+            t->len_out = t->ret_cd;
+            t->buffer_out = (char *) malloc (t->len_out);
+            t->buffer_out_slot = find_slot ((U_LONG_PTR)&(t->buffer_out [0]));
+
+            for (i = 0; i < t->ret_cd; i++)
+                t->buffer_out [i] = DCCascii_to_ebcdic [(unsigned char) hostname [i]];
+        }
+        return;
 
     case 19:  /* GETPEERNAME */
 
