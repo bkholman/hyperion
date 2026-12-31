@@ -747,73 +747,6 @@ int     r1, r2;                         /* Values of R fields        */
 /*-------------------------------------------------------------------*/
 /* Table of Arithmetic Left Shift masks to isolate significant bits  */
 /*-------------------------------------------------------------------*/
-U32 ashift32_bits[64] =
-{
-    0x00000000,  //  0
-    0x40000000,  //  1
-    0x60000000,  //  2
-    0x70000000,  //  3
-    0x78000000,  //  4
-    0x7C000000,  //  5
-    0x7E000000,  //  6
-    0x7F000000,  //  7
-    0x7F800000,  //  8
-    0x7FC00000,  //  9
-    0x7FE00000,  // 10
-    0x7FF00000,  // 11
-    0x7FF80000,  // 12
-    0x7FFC0000,  // 13
-    0x7FFE0000,  // 14
-    0x7FFF0000,  // 15
-    0x7FFF8000,  // 16
-    0x7FFFC000,  // 17
-    0x7FFFE000,  // 18
-    0x7FFFF000,  // 19
-    0x7FFFF800,  // 20
-    0x7FFFFC00,  // 21
-    0x7FFFFE00,  // 22
-    0x7FFFFF00,  // 23
-    0x7FFFFF80,  // 24
-    0x7FFFFFC0,  // 25
-    0x7FFFFFE0,  // 26
-    0x7FFFFFF0,  // 27
-    0x7FFFFFF8,  // 28
-    0x7FFFFFFC,  // 29
-    0x7FFFFFFE,  // 30
-    0x7FFFFFFF,  // 31
-    0x7FFFFFFF,  // 32
-    0x7FFFFFFF,  // 33
-    0x7FFFFFFF,  // 34
-    0x7FFFFFFF,  // 35
-    0x7FFFFFFF,  // 36
-    0x7FFFFFFF,  // 37
-    0x7FFFFFFF,  // 38
-    0x7FFFFFFF,  // 39
-    0x7FFFFFFF,  // 40
-    0x7FFFFFFF,  // 41
-    0x7FFFFFFF,  // 42
-    0x7FFFFFFF,  // 43
-    0x7FFFFFFF,  // 44
-    0x7FFFFFFF,  // 45
-    0x7FFFFFFF,  // 46
-    0x7FFFFFFF,  // 47
-    0x7FFFFFFF,  // 48
-    0x7FFFFFFF,  // 49
-    0x7FFFFFFF,  // 50
-    0x7FFFFFFF,  // 51
-    0x7FFFFFFF,  // 52
-    0x7FFFFFFF,  // 53
-    0x7FFFFFFF,  // 54
-    0x7FFFFFFF,  // 55
-    0x7FFFFFFF,  // 56
-    0x7FFFFFFF,  // 57
-    0x7FFFFFFF,  // 58
-    0x7FFFFFFF,  // 59
-    0x7FFFFFFF,  // 60
-    0x7FFFFFFF,  // 61
-    0x7FFFFFFF,  // 62
-    0x7FFFFFFF,  // 63
-};
 U64 ashift64_bits[64] =
 {
     0x0000000000000000ULL,  //  0
@@ -981,45 +914,17 @@ DEF_INST(shift_left_single)
 int     r1, r3;                         /* Register numbers          */
 int     b2;                             /* effective address base    */
 VADR    effective_addr2;                /* effective address         */
-BYTE    shift_amt;                      /* Shift count               */
-U32     sign_bit;                       /* Sign bit of op1           */
-U32     numeric_bits;                   /* Numeric part of op1       */
-bool    overflow;                       /* true if overflow          */
 
     RS( inst, regs, r1, r3, b2, effective_addr2 );
 
-    /* Use rightmost six bits of operand address as shift count */
-    if ((shift_amt = effective_addr2 & 0x3F) != 0)
+    regs->psw.cc = shift_left_arithmetic_32( &regs->GR_L(r1),
+                                            regs->GR_L(r1), effective_addr2 & 0x3F );
+    if (regs->psw.cc == 3)
     {
-        /* Load the numeric and sign portions from the R1 register */
-        sign_bit     = regs->GR_L(r1) & 0x80000000;
-        numeric_bits = regs->GR_L(r1) & 0x7FFFFFFF;
-
-        /* Check for overflow */
-        overflow = (!sign_bit && (numeric_bits & ashift32_bits[ shift_amt ])) ||
-                   ( sign_bit && (numeric_bits & ashift32_bits[ shift_amt ])
-                                              != ashift32_bits[ shift_amt ]);
-        /* Do the shift */
-        numeric_bits <<= shift_amt;
-        numeric_bits &= 0x7FFFFFFF;
-
-        /* Load the updated value into the R1 register */
-        regs->GR_L(r1) = sign_bit | numeric_bits;
-
-        /* Condition code 3 and program check if overflow occurred */
-        if (overflow)
-        {
-            regs->psw.cc = 3;
-            if (FOMASK( &regs->psw ))
-                regs->program_interrupt( regs, PGM_FIXED_POINT_OVERFLOW_EXCEPTION );
-            return;
-        }
+        if (FOMASK( &regs->psw ))
+            regs->program_interrupt( regs, PGM_FIXED_POINT_OVERFLOW_EXCEPTION );
+        return;
     }
-
-    /* Set the condition code */
-    regs->psw.cc = (S32)regs->GR_L(r1) > 0 ? 2
-                 : (S32)regs->GR_L(r1) < 0 ? 1
-                 :                           0;
 
     /* Check for PER 1 GRA event */
     PER_GRA_CHECK( regs, PER_GRA_MASK( r1 ));
