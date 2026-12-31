@@ -63,6 +63,40 @@ DLL_EXPORT bool fmhost_tcpip_loopback_policy_enabled (void)
     return mode && strcmp (mode, "1") == 0;
 }
 
+DLL_EXPORT bool fmhost_tcpip_development_ports_enabled (void)
+{
+    const char* mode = getenv ("FMHOST_MAINOS_DEVELOPMENT_PORTS");
+    return fmhost_tcpip_loopback_policy_enabled () && mode && strcmp (mode, "1") == 0;
+}
+
+enum {
+    mainos_ftp_port = 24521,
+    mainos_ftp_passive_first = 24530,
+    mainos_ftp_passive_last = 24729,
+    mainos_rest_port = 24831,
+    development_port_offset = 1000
+};
+
+/* Accepted sockets inherit their listener's logical local port. The client's
+   ephemeral peer port remains native. */
+static unsigned short guest_local_port [Ccom];
+static unsigned short guest_peer_port [Ccom];
+
+static unsigned short development_service_port (unsigned short port)
+{
+    if (port == mainos_ftp_port || port == mainos_rest_port ||
+        (port >= mainos_ftp_passive_first && port <= mainos_ftp_passive_last))
+        return port + development_port_offset;
+    return 0;
+}
+
+static void restore_guest_port (SOCKADDR_IN* address, unsigned short port)
+{
+    if (port && address->sin_family == AF_INET &&
+        ntohs (address->sin_port) == development_service_port (port))
+        address->sin_port = htons (port);
+}
+
 static bool guest_ipv4_loopback (int family, u_int address)
 {
     return family == AF_INET && (address & 0xff000000U) == 0x7f000000U;
@@ -275,6 +309,9 @@ static u_int  check_not_sock (u_int  s, talk_ptr t) {
 
 static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
     const bool loopback_only = fmhost_tcpip_loopback_policy_enabled ();
+    const bool development_ports = fmhost_tcpip_development_ports_enabled ();
+    unsigned short logical_port;
+    unsigned short native_port;
     const char* hostname;
     int    i;
     socklen_t  isock;
@@ -380,6 +417,8 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
             return;  /* ERROR */
         }
 
+        guest_local_port [m] = 0;
+        guest_peer_port [m] = 0;
         Ccom_opn [m] = 1;
 
         release_lock (&tcpip_lock);
@@ -396,14 +435,18 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
         if (check_not_sock (m, t)) return;
 
+        logical_port = (unsigned short)(aux2 & 0xffff);
+        native_port = development_ports ? development_service_port (logical_port) : logical_port;
+
         /* MainOS HTTPD 4.5.1 binds to INADDR_ANY. Translate only its
            configured port, only in managed mode with the loopback guard on. */
-        if (loopback_only && i == AF_INET && aux1 == INADDR_ANY && (aux2 & 0xffff) == 24831) {
+        if (loopback_only && i == AF_INET && aux1 == INADDR_ANY && logical_port == mainos_rest_port) {
             const char* rest = getenv ("FMHOST_MAINOS_REST");
             if (rest && strcmp (rest, "1") == 0) aux1 = INADDR_LOOPBACK;
         }
 
-        if (loopback_only && !guest_ipv4_loopback (i, aux1)) {
+        if ((loopback_only && !guest_ipv4_loopback (i, aux1)) ||
+            (development_ports && logical_port && !native_port)) {
             Cerr [m] = hEADDRNOTAVAIL;
             t->ret_cd = -1;
             return;
@@ -418,7 +461,7 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
         Clocal_adx.sin_addr.s_addr = htonl (aux1);
 
-        Clocal_adx.sin_port = htons ((unsigned short)(aux2 & 0xFFFF));
+        Clocal_adx.sin_port = htons (native_port);
 
         if (bind (Ccom_han [m], (LPSOCKADDR)&Clocal_adx, sizeof (Clocal_adx))) {
 
@@ -428,6 +471,7 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
             return;  /* ERROR */
         }
 
+        guest_local_port [m] = development_ports ? logical_port : 0;
         t->ret_cd = 0;
         return;
 
@@ -438,7 +482,10 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
         if (check_not_sock (m, t)) return;
 
-        if (loopback_only && !guest_ipv4_loopback (i, aux1)) {
+        logical_port = (unsigned short)(aux2 & 0xffff);
+        native_port = development_ports ? development_service_port (logical_port) : logical_port;
+        if ((loopback_only && !guest_ipv4_loopback (i, aux1)) ||
+            (development_ports && !native_port)) {
             Cerr [m] = hEHOSTUNREACH;
             t->ret_cd = -1;
             return;
@@ -450,7 +497,7 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
         Clocal_adx.sin_addr.s_addr = htonl (aux1);
 
-        Clocal_adx.sin_port = htons ((unsigned short)(aux2 & 0xFFFF));
+        Clocal_adx.sin_port = htons (native_port);
 
         k = 1;
         ioctlsocket (Ccom_han [m], FIONBIO, &k);
@@ -460,6 +507,10 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
 
         k = 0;
         ioctlsocket (Ccom_han [m], FIONBIO, &k);
+
+        if (development_ports && (i == 0 || Cerr [m] == hEINPROGRESS ||
+            Cerr [m] == hEWOULDBLOCK))
+            guest_peer_port [m] = logical_port;
 
         if (i == -1) {
 
@@ -587,6 +638,8 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
             }
         }
 
+        guest_local_port [m] = guest_local_port [aux1];
+        guest_peer_port [m] = 0;
         Ccom_opn [m] = 1;
 
         release_lock (&tcpip_lock);
@@ -746,6 +799,7 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
         if (t->ret_cd == -1) {
             Cerr [aux1] = Get_errno ();
         } else {
+            restore_guest_port ((SOCKADDR_IN *)t->buffer_out, guest_local_port [aux1]);
             ((SOCKADDR_IN *)(t->buffer_out))->sin_family = htons (((SOCKADDR_IN *)(t->buffer_out))->sin_family);
         }
 
@@ -1054,6 +1108,7 @@ static void EZASOKET (u_int  func, int  aux1, int  aux2, talk_ptr t) {
         if (t->ret_cd == -1) {
             Cerr [aux1] = Get_errno ();
         } else {
+            restore_guest_port ((SOCKADDR_IN *)t->buffer_out, guest_peer_port [aux1]);
             ((SOCKADDR_IN *)(t->buffer_out))->sin_family = htons (((SOCKADDR_IN *)(t->buffer_out))->sin_family);
         }
 

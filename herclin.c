@@ -320,6 +320,14 @@ int main( int argc, char* argv[] )
 #endif
 
 #if defined( __APPLE__ )
+    if (argc == 2 && strcmp( argv[1], "--fmhost-development-ports-capability" ) == 0)
+    {
+        bool (*enabled)(void) = (bool (*)(void)) dlsym(
+            RTLD_DEFAULT, "fmhost_tcpip_development_ports_enabled" );
+        if (!enabled || !enabled())
+            return EXIT_FAILURE;
+        return puts( "FMHOST_DEVELOPMENT_PORTS_V1" ) == EOF ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
     if (argc == 2 && strcmp( argv[1], "--fmhost-loopback-capability" ) == 0)
     {
         bool (*enabled)(void) = (bool (*)(void)) dlsym(
