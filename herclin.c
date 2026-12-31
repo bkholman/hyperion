@@ -286,7 +286,8 @@ LOCK  kb_lock;      // keyboard lock
 COND  kb_read_cond; // keyboard read requested
 COND  kb_data_cond; // keyboard data available
 TID   kb_tid;       // keyboard thread id
-char *cmdbuf, *cmd; // keyboard variables
+char *cmdbuf;       // shared command buffer
+bool kb_data_ready; // protected by kb_lock
 
 #define CMDBUFSIZ  1024
 
@@ -294,23 +295,22 @@ void* kb_thread( void* argp )
 {
     UNREFERENCED( argp );
 
-    while (1)
+    while (fgets( cmdbuf, CMDBUFSIZ, stdin ))
     {
-        if ((cmd = fgets( cmdbuf, CMDBUFSIZ, stdin )))
+        obtain_lock( &kb_lock );
         {
-            obtain_lock( &kb_lock );
-            {
-                /* (remove newline) */
-                cmd[ strlen( cmd ) - 1 ] = 0;
+            size_t length = strlen( cmdbuf );
+            if (length && cmdbuf[ length - 1 ] == '\n')
+                cmdbuf[ length - 1 ] = 0;
 
-                broadcast_condition( &kb_data_cond );
+            kb_data_ready = true;
+            broadcast_condition( &kb_data_cond );
+            while (kb_data_ready)
                 wait_condition( &kb_read_cond, &kb_lock );
-            }
-            release_lock( &kb_lock );
         }
+        release_lock( &kb_lock );
     }
-
-    UNREACHABLE_CODE( return NULL );
+    return NULL;
 }
 
 int main( int argc, char* argv[] )
@@ -457,35 +457,22 @@ int main( int argc, char* argv[] )
             }
             while (!hercules_has_exited)
             {
-                /* Request more keyboard data */
+                // A command remains ready even if its signal races the timeout.
+                while (!kb_data_ready && !hercules_has_exited)
+                    timed_wait_condition_relative_usecs( &kb_data_cond, &kb_lock,
+                                                        PANEL_REFRESH_RATE_FAST * 1000, NULL );
+                if (hercules_has_exited)
+                    break;
+
+                if (!(fmhost_inspection_enabled &&
+                      (fmhost_inspect_psw( cmdbuf ) || fmhost_inspect_devices( cmdbuf ) || fmhost_inspect_rates( cmdbuf ) ||
+                       fmhost_inspect_dasd( cmdbuf ) || fmhost_inspect_storage( cmdbuf ) ||
+                       fmhost_inspect_disassembly( cmdbuf ) || fmhost_execute_debugger( cmdbuf ) ||
+                       fmhost_change_tape( cmdbuf ) || fmhost_vtam_terminal( cmdbuf, process_command ))))
+                    process_command( cmdbuf );
+
+                kb_data_ready = false;
                 broadcast_condition( &kb_read_cond );
-
-                /* Wait for data to arrive */
-                while
-                (1
-                    && !hercules_has_exited
-                    && timed_wait_condition_relative_usecs
-                       (
-                           &kb_data_cond,
-                           &kb_lock,
-                           PANEL_REFRESH_RATE_FAST * 1000,
-                           NULL
-                       )
-                       != 0
-                )
-                {
-                    ;  // (do nothing! keep waiting!)
-                }
-
-                /* Process keyboard data */
-                if (!hercules_has_exited &&
-                    !(fmhost_inspection_enabled &&
-                        (fmhost_inspect_psw( cmd ) || fmhost_inspect_devices( cmd ) || fmhost_inspect_rates( cmd ) ||
-                         fmhost_inspect_dasd( cmd ) ||
-                            fmhost_inspect_storage( cmd ) || fmhost_inspect_disassembly( cmd ) ||
-                            fmhost_execute_debugger( cmd ) ||
-                            fmhost_change_tape( cmd ) || fmhost_vtam_terminal( cmd, process_command ))))
-                    process_command( cmd );
             }
         }
         release_lock( &kb_lock );
