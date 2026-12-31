@@ -1313,26 +1313,27 @@ int     i;
 
     effective_addr2 &= 0xFFFF;
 
-    /* Hercules has as many channelsets as CSS's */
-    if(effective_addr2 >= FEATURE_LCSS_MAX)
-    {
-        PTIO(ERR,"*CONCS");
-        regs->psw.cc = 3;
-        return;
-    }
+    OBTAIN_INTLOCK(regs);
 
-    /* If the addressed channel set is currently connected
-       then return with cc0 */
-    if(regs->chanset == effective_addr2)
+    /* Retain the current connection only if it is the requested set. */
+    if (regs->chanset == effective_addr2 && regs->chanset != 0xFFFF)
     {
+        RELEASE_INTLOCK(regs);
         regs->psw.cc = 0;
         return;
     }
 
-    /* Disconnect channel set */
     regs->chanset = 0xFFFF;
 
-    OBTAIN_INTLOCK(regs);
+    /* Hercules has as many channel sets as CSSs.  A failed selection
+       still leaves the requesting CPU disconnected. */
+    if (effective_addr2 >= FEATURE_LCSS_MAX)
+    {
+        RELEASE_INTLOCK(regs);
+        PTIO(ERR,"*CONCS");
+        regs->psw.cc = 3;
+        return;
+    }
 
     /* If the addressed channelset is connected to another
        CPU then return with cc1 */
