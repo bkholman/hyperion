@@ -305,6 +305,10 @@ int     i;                              /* Array subscript           */
         goto asn_afx_tran_excp;
 
 #if !defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
+#if __GEN_ARCH == 370
+    if (afte & DAS_370_RESERVED_HIGH)
+        goto asn_asn_tran_spec_excp;
+#endif
     /* ASN translation specification exception if reserved bits set */
     if (!ASF_ENABLED(regs)) {
         if (afte & AFTE_RESV_0)
@@ -355,6 +359,11 @@ int     i;                              /* Array subscript           */
         goto asn_asx_tran_excp;
 
 #if !defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
+#if __GEN_ARCH == 370
+    /* Validate the linkage-table designation even for SSAR, which only installs the STD. */
+    if (aste[3] & DAS_370_RESERVED_HIGH)
+        goto asn_asn_tran_spec_excp;
+#endif
     /* Check the reserved bits in first two words of ASTE */
     if ((aste[0] & ASTE0_RESV) || (aste[1] & ASTE1_RESV)
         || ((aste[0] & ASTE0_BASE)

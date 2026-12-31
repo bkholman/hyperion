@@ -126,7 +126,7 @@ inline BYTE ARCH_DEP( _get_storage_key )( U64 abs, BYTE K )
     if (IS_DOUBLE_KEYED_4K_BYTE_BLOCK( K ))
     {
         skey  = *_get_storekey1_ptr( abs );
-        skey |= *_get_storekey2_ptr( abs ) & ~(STORKEY_KEY);
+        skey |= *_get_storekey2_ptr( abs ) & (STORKEY_REF | STORKEY_CHANGE | STORKEY_BADFRM);
     }
     else
         skey  = *_get_storekey_ptr(  abs, K );
@@ -140,7 +140,7 @@ inline BYTE ARCH_DEP( _get_dev_storage_key )( DEVBLK* dev, U64 abs, BYTE K )
     if (IS_DOUBLE_KEYED_4K_BYTE_BLOCK( K ))
     {
         skey  = *_get_dev_storekey1_ptr( dev, abs );
-        skey |= *_get_dev_storekey2_ptr( dev, abs ) & ~(STORKEY_KEY);
+        skey |= *_get_dev_storekey2_ptr( dev, abs ) & (STORKEY_REF | STORKEY_CHANGE | STORKEY_BADFRM);
     }
     else
         skey  = *_get_dev_storekey_ptr(  dev, abs, K );
