@@ -623,9 +623,16 @@ DLL_EXPORT int ARCH_DEP( fix_program_interrupt_PSW )( REGS* regs )
            by the same amount to point to the actual instruction
            that actually program checked.
         */
-        regs->psw.ilc  = ilc;  // (guessed value)
-        regs->ip      += ilc;  // (so trace_program_interrupt can undo)
-        regs->psw.IA  += ilc;  // (so trace_program_interrupt can undo)
+        regs->psw.ilc = ilc;
+#if __GEN_ARCH == 370
+        /* The interruption ending rule adjusts the address of a fetch
+           fault. Tracing does not use ip for an invalid fetch. */
+        if (!regs->instinvalid)
+#endif
+        {
+            regs->ip     += ilc;
+            regs->psw.IA += ilc;
+        }
 
         PTT_PGM( "fxpiPSW ilc", regs->ip, regs->psw.IA, ilc );
     }
@@ -2285,6 +2292,13 @@ void ARCH_DEP( process_trace )( REGS* regs, BYTE* dest )
             hostregs->waittod = 0;
         }
         RELEASE_INTLOCK( hostregs );
+
+#if __GEN_ARCH == 370
+        /* The panel can install a wait PSW while this fetch is parked.
+           Process that wait before refetching or dispatching anything. */
+        if (regs->host && WAITSTATE( &regs->psw ))
+            RETURN_INTCHECK( regs );
+#endif
     }
 } /* process_trace */
 

@@ -18,6 +18,7 @@ DISABLE_GCC_UNUSED_FUNCTION_WARNING;
 
 #include "hercules.h"
 #include "opcode.h"
+#include "inline.h"
 #include "fmhost_break_scope.h"
 
 /*-------------------------------------------------------------------*/
@@ -62,6 +63,23 @@ int ARCH_DEP( archdep_pr_cmd )( REGS *regs, int argc, char *argv[] )
     WRMSG( HHC02277, "I", buf );        /* and then show it to them  */
     return 0;
 }
+
+
+#if __GEN_ARCH == 370
+static void ARCH_DEP( finish_panel_psw_edit )( REGS* regs, bool replace_ia )
+{
+    /* A guest DIAG can edit the PSW after decode has advanced ip.
+       Keep that continuation unless the command supplied an address. */
+    if (replace_ia)
+        regs->aie = INVALID_AIE;
+    else
+        INVALIDATE_AIA( regs );
+
+    regs->psw.IA &= AMASK24;
+    SET_IC_MASK( regs );
+    TEST_SET_AEA_MODE( regs );
+}
+#endif
 
 
 /*-------------------------------------------------------------------*/
@@ -792,8 +810,15 @@ char  buf[512];
        to the instruction address and invalidate the instruction pointer */
     if (modflag)
     {
-        regs->psw.IA_G &= regs->psw.AMASK_G;
-        regs->aie = INVALID_AIE;
+#if defined( _370 )
+        if (regs->arch_mode == ARCH_370_IDX)
+            s370_finish_panel_psw_edit( regs, updia );
+        else
+#endif
+        {
+            regs->psw.IA_G &= regs->psw.AMASK_G;
+            regs->aie = INVALID_AIE;
+        }
     }
 
     /* Display the PSW and each of its individual fields... */
