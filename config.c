@@ -689,6 +689,11 @@ char      buf[32];
     dev->cpuprio = sysblk.cpuprio;
     dev->devprio = sysblk.devprio;
     dev->hnd = NULL;
+#if defined(__APPLE__)
+    /* Neither a recycled device block nor a rename inherits a witness. */
+    dev->fmhost_first_token = 0;
+    dev->fmhost_detach_ticks = 0;
+#endif
     dev->devnum = devnum;
 
     MSGBUF( buf,  "&dev->lock %1d:%04X", LCSS_DEVNUM );
@@ -1503,6 +1508,11 @@ DEVBLK *dev;                            /* -> Device block           */
     OBTAIN_DEVLOCK( dev );
 
     /* Update the device number in the DEVBLK */
+#if defined(__APPLE__)
+    /* Neither a recycled device block nor a rename inherits a witness. */
+    dev->fmhost_first_token = 0;
+    dev->fmhost_detach_ticks = 0;
+#endif
     dev->devnum = newdevn;
 
     /* Update the device number in the PMCW */

@@ -152,6 +152,84 @@ static bool fmhost_delivery_request(const char *command)
     return true;
 }
 
+/* Strict private commands. No guest command, terminal input or activation.
+   The supervisor is responsible for independent evidence of guest release. */
+#if defined(__APPLE__)
+static bool fmhost_decimal(const char** cursor, uint64_t limit, uint64_t* value)
+{
+    const char* p = *cursor;
+    uint64_t v = 0;
+    if (*p < '1' || *p > '9') return false;
+    do
+    {
+        const unsigned digit = *p++ - '0';
+        if (v > (limit - digit) / 10) return false;
+        v = 10 * v + digit;
+    } while (*p >= '0' && *p <= '9');
+    *cursor = p;
+    *value = v;
+    return true;
+}
+#endif
+
+static bool fmhost_recover_terminal(const char* command)
+{
+#if defined(__APPLE__)
+    const char* p = command;
+    uint64_t token, ticks;
+    bool ok = false;
+    if (strncmp(p, "FMHOST32706", 11)) return false;
+    p += 11;
+    const bool claim = !strncmp(p, " CLAIM ", 7);
+    if (!claim && strncmp(p, " RELEASE ", 9)) return true;
+    p += claim ? 7 : 9;
+    if (strncmp(p, "00C", 3) || p[3] < '0' || p[3] > '6' || p[4] != ' ')
+        return true;
+    const U16 address = 0x00C0 + p[3] - '0';
+    p += 5;
+    if (!fmhost_decimal(&p, UINT32_MAX, &token) || *p++ != ' ' ||
+        !fmhost_decimal(&p, UINT64_MAX, &ticks) || *p)
+        return true;
+
+    if (sysblk.fmhost_recovery && sysblk.fmhost_quarantine == address &&
+        (!claim || sysblk.fmhost_recovery == FM_RECOVERY_CLAIM))
+    {
+        obtain_lock(&sysblk.config);
+        DEVBLK* dev = find_device_by_devnum(0, address);
+        if (dev)
+        {
+            OBTAIN_DEVLOCK(dev);
+            BYTE expected = claim ? FM_GATE_OPEN : FM_GATE_HELD;
+            if (dev->allocated && dev->console && dev->devtype == 0x3270 &&
+                SSID_TO_LCSS(dev->ssid) == 0 && dev->devnum == address &&
+                !dev->connected && !dev->tn && dev->fd == -1 &&
+                dev->fmhost_first_token == token && dev->fmhost_detach_ticks == ticks &&
+                __atomic_compare_exchange_n(&sysblk.fmhost_quarantined, &expected,
+                    claim ? FM_GATE_HELD : FM_GATE_RELEASED, false,
+                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            {
+                ok = true;
+                if (claim)
+                    LOGMSG("FMHOST32705 %04X %"PRIu32"\n", address, (U32)token);
+                else
+                {
+                    dev->fmhost_first_token = 0;
+                    dev->fmhost_detach_ticks = 0;
+                }
+            }
+            RELEASE_DEVLOCK(dev);
+        }
+        release_lock(&sysblk.config);
+    }
+    fmhost_inspection_reply("FMHOST32706 %s %04X %"PRIu32" %"PRIu64" %u\n",
+        claim ? "CLAIM" : "RELEASE", address, (U32)token, ticks, ok ? 1U : 0U);
+    return true;
+#else
+    UNREFERENCED(command);
+    return false;
+#endif
+}
+
 static bool fmhost_vtam_terminal(const char* command, COMMANDHANDLER process_command)
 {
     static const char prefix[] = "FMHOST32702 ";
@@ -533,7 +611,8 @@ int main( int argc, char* argv[] )
                        fmhost_inspect_disassembly( cmdbuf ) || fmhost_execute_debugger( cmdbuf ) ||
                        fmhost_inspect_machine_registers( cmdbuf ) || fmhost_power_off( cmdbuf ) ||
                        fmhost_change_tape( cmdbuf ) || fmhost_operator_console( cmdbuf ) ||
-                       fmhost_delivery_request( cmdbuf ) || fmhost_vtam_terminal( cmdbuf, process_command ))))
+                       fmhost_delivery_request( cmdbuf ) || fmhost_recover_terminal( cmdbuf ) ||
+                       fmhost_vtam_terminal( cmdbuf, process_command ))))
                     process_command( cmdbuf );
 
                 kb_data_ready = false;

@@ -995,6 +995,19 @@ int     rc, maxprio, minprio;
     /* Read once, before any listener starts. Never run an opted-in trial
        with an ambiguous address or missing supervisor observations. */
     const char* target = getenv("FMHOST_TERMINAL_QUARANTINE");
+    const char* recovery = getenv("FMHOST_TERMINAL_RECOVERY");
+    if (recovery)
+    {
+        const char* inspection = getenv("FMHOST_PROCESSOR_INSPECTION");
+        if (!target || !inspection || strcmp(inspection, "1") ||
+            (strcmp(recovery, "AUTO") && strcmp(recovery, "CLAIM")))
+        {
+            fprintf(stderr, "Invalid terminal recovery configuration\n");
+            return 1;
+        }
+        sysblk.fmhost_recovery = !strcmp(recovery, "AUTO") ?
+            FM_RECOVERY_AUTO : FM_RECOVERY_CLAIM;
+    }
     if (target)
     {
         const char* direct = getenv("FMHOST_DIRECT_TSO");

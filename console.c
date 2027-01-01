@@ -774,10 +774,13 @@ static void  disconnect_console_device( DEVBLK* dev )
     /* Publish under the same device lock used by connect_client, before
        making the device available. The latch survives device replacement
        and applies even when no local binding frame was possible. */
-    const bool fence = sysblk.fmhost_quarantine && dev->connected && dev->tn &&
+    BYTE expected = FM_GATE_OPEN;
+    const bool fence = sysblk.fmhost_recovery != FM_RECOVERY_CLAIM &&
+        sysblk.fmhost_quarantine && dev->connected && dev->tn &&
         dev->devtype == 0x3270 && SSID_TO_LCSS(dev->ssid) == 0 &&
         dev->devnum == sysblk.fmhost_quarantine &&
-        !__atomic_exchange_n(&sysblk.fmhost_quarantined, 1, __ATOMIC_ACQ_REL);
+        __atomic_compare_exchange_n(&sysblk.fmhost_quarantined, &expected,
+            FM_GATE_HELD, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 #endif
     dev->connected =  0;
     dev->fd        = -1;
@@ -799,6 +802,9 @@ static void  disconnect_console_device( DEVBLK* dev )
         const uint64_t ticks = mach_continuous_time();
         if (ticks)
         {
+            if (sysblk.fmhost_recovery && token == dev->fmhost_first_token &&
+                bound == sysblk.fmhost_quarantine && !dev->fmhost_detach_ticks)
+                dev->fmhost_detach_ticks = ticks;
             LOGMSG("FMHOST32704 %04X %"PRIu32" %"PRIu64"\n", bound, token, ticks);
             if (fence)
                 LOGMSG("FMHOST32705 %04X %"PRIu32"\n", bound, token);
@@ -878,6 +884,11 @@ static int  loc3270_init_handler( DEVBLK* dev, int argc, char* argv[] )
 {
     int ac = 0;
     BYTE dt;
+
+#if defined(__APPLE__)
+    dev->fmhost_first_token = 0;
+    dev->fmhost_detach_ticks = 0;
+#endif
 
     /* Close the existing file in case we're re-initialising */
     if (dev->fd >= 0)
@@ -3137,11 +3148,16 @@ size_t                  logoheight;     /* Logo file number of lines */
             /* All explicit, pooled, grouped and LAN claims pass here. */
 #if defined(__APPLE__)
             if (sysblk.fmhost_quarantine && dev->devnum == sysblk.fmhost_quarantine &&
-                SSID_TO_LCSS(dev->ssid) == 0 &&
-                __atomic_load_n(&sysblk.fmhost_quarantined, __ATOMIC_ACQUIRE))
+                SSID_TO_LCSS(dev->ssid) == 0)
             {
-                RELEASE_DEVLOCK( dev );
-                continue;
+                const BYTE gate = __atomic_load_n(&sysblk.fmhost_quarantined, __ATOMIC_ACQUIRE);
+                /* A socket accepted before release cannot wait out the fence. */
+                if (!dev->allocated || gate == FM_GATE_HELD ||
+                    (gate == FM_GATE_RELEASED && !tn->fmhost_after_release))
+                {
+                    RELEASE_DEVLOCK( dev );
+                    continue;
+                }
             }
 #endif
             /* Test for available device */
@@ -3164,6 +3180,18 @@ size_t                  logoheight;     /* Logo file number of lines */
 
             /* --- WE FOUND OUR DEVBLK --- */
 
+#if defined(__APPLE__)
+            /* Consume the trial on the first claim, including unobserved
+               clients. A second claim permanently invalidates the first. */
+            if (sysblk.fmhost_recovery && dev->devnum == sysblk.fmhost_quarantine &&
+                SSID_TO_LCSS(dev->ssid) == 0)
+            {
+                dev->fmhost_detach_ticks = 0;
+                dev->fmhost_first_token =
+                    __atomic_exchange_n(&sysblk.fmhost_first_used, 1, __ATOMIC_ACQ_REL)
+                    ? 0 : tn->fmhost_connection;
+            }
+#endif
             /* Claim this device for the client */
             tn->dev = dev;      /* tn  -->  dev */
             dev->tn = tn;       /* tn  <--  dev */
@@ -3805,6 +3833,10 @@ int prev_rlen3270;
         if (lan_client || (lsock2 > 0 && FD_ISSET(lsock2, &readset))
             || (lsock >= 0 && FD_ISSET(lsock, &readset)))
         {
+#if defined(__APPLE__)
+            const bool after_release = sysblk.fmhost_recovery &&
+                __atomic_load_n(&sysblk.fmhost_quarantined, __ATOMIC_ACQUIRE) == FM_GATE_RELEASED;
+#endif
             /* Accept a connection and create conversation socket */
             if (lan_client)
             {
@@ -3888,6 +3920,9 @@ int prev_rlen3270;
                 tn->csock = csock;
                 tn->sysg  = sysg;
                 tn->fmhost_lan = lan_client;
+#if defined(__APPLE__)
+                tn->fmhost_after_release = after_release;
+#endif
                 tn->fmhost_connection = ++clid;
                 MSGBUF( tn->clientid, "client %u", clid );
 
