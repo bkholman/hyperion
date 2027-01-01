@@ -1352,6 +1352,9 @@ struct TELNET {
         FM_DELIVERY fmhost_delivery;
 #endif
         U32     fmhost_connection;     /* Local supervisor token    */
+#if defined(__APPLE__)
+        U16     fmhost_detach_device;  /* Bound display, zero if off */
+#endif
 };
 
 

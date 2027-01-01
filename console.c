@@ -774,11 +774,24 @@ static void  disconnect_console_device( DEVBLK* dev )
     dev->fd        = -1;
 
 #if defined(__APPLE__)
+    /* Capture the original assignment before freeing the Telnet client.
+       OPEN may already have cleared fmhost_waiting_vtam. */
+    const U16 bound = dev->tn ? dev->tn->fmhost_detach_device : 0;
+    const U32 token = bound && bound == dev->devnum ? dev->tn->fmhost_connection : 0;
     if (dev->tn) fm_q_disconnect(&sysblk.fmhost_queue,dev->tn->fmhost_connection);
 #endif
     disconnect_telnet_client( dev->tn );
 
     dev->tn        = NULL;
+#if defined(__APPLE__)
+    /* This observes local teardown only. Guest ownership is independent. */
+    if (token)
+    {
+        const uint64_t ticks = mach_continuous_time();
+        if (ticks)
+            LOGMSG("FMHOST32704 %04X %"PRIu32" %"PRIu64"\n", bound, token, ticks);
+    }
+#endif
 }
 
 /*-------------------------------------------------------------------*/
@@ -3270,9 +3283,27 @@ size_t                  logoheight;     /* Logo file number of lines */
         const char* bindings = getenv("FMHOST_TERMINAL_BINDINGS");
         const unsigned int peer_port = ntohs( client.sin_port );
         if (local_peer && peer_port != 0 && bindings && strcmp(bindings, "1") == 0)
+        {
+            const char* detach = getenv("FMHOST_TERMINAL_DISCONNECTS");
+            const bool observe = detach && strcmp(detach, "1") == 0;
+            if (observe)
+            {
+                OBTAIN_DEVLOCK(dev);
+                if (!dev->connected || dev->tn != tn)
+                {
+                    RELEASE_DEVLOCK(dev);
+                    free(clientip);
+                    return NULL;
+                }
+                if (!tn->fmhost_lan && tn->fmhost_connection && fmhost_vtam_user_device(dev))
+                    tn->fmhost_detach_device = dev->devnum;
+            }
             LOGMSG("FMHOST32703 %04X %"PRIu32" %u %"PRIu64"\nFMHOST32701 %04X %"PRIu32"\n",
                    dev->devnum, tn->fmhost_connection, peer_port, mach_continuous_time(),
                    dev->devnum, tn->fmhost_connection);
+            if (observe)
+                RELEASE_DEVLOCK(dev);
+        }
         else
 #endif
             LOGMSG("FMHOST32701 %04X %"PRIu32"\n", dev->devnum, tn->fmhost_connection);
