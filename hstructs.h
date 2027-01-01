@@ -1221,6 +1221,10 @@ atomic_update64( &sysblk.txf_stats[ contran ? 1 : 0 ].txf_ ## ctr, +1 )
         REGS    dummyregs;              /* Regs for unconfigured CPU */
 
         unsigned int msglvl;            /* Message level             */
+#if defined(__APPLE__)
+        U16     fmhost_quarantine;      /* Diagnostic LCSS 0 address */
+        BYTE    fmhost_quarantined;     /* Set once, until exit     */
+#endif
 
 #define MLVL_VERBOSE 0x80000000         /* Show cfg file messages    */
 #define MLVL_DEBUG   0x40000000         /* Prefix w/filename(line#)  */

@@ -770,6 +770,15 @@ static void  disconnect_console_device( DEVBLK* dev )
        such as when a serious I/O error occurs. It physically
        closes the device and marks it available for reuse.
     */
+#if defined(__APPLE__)
+    /* Publish under the same device lock used by connect_client, before
+       making the device available. The latch survives device replacement
+       and applies even when no local binding frame was possible. */
+    const bool fence = sysblk.fmhost_quarantine && dev->connected && dev->tn &&
+        dev->devtype == 0x3270 && SSID_TO_LCSS(dev->ssid) == 0 &&
+        dev->devnum == sysblk.fmhost_quarantine &&
+        !__atomic_exchange_n(&sysblk.fmhost_quarantined, 1, __ATOMIC_ACQ_REL);
+#endif
     dev->connected =  0;
     dev->fd        = -1;
 
@@ -789,7 +798,11 @@ static void  disconnect_console_device( DEVBLK* dev )
     {
         const uint64_t ticks = mach_continuous_time();
         if (ticks)
+        {
             LOGMSG("FMHOST32704 %04X %"PRIu32" %"PRIu64"\n", bound, token, ticks);
+            if (fence)
+                LOGMSG("FMHOST32705 %04X %"PRIu32"\n", bound, token);
+        }
     }
 #endif
 }
@@ -3121,6 +3134,16 @@ size_t                  logoheight;     /* Logo file number of lines */
 
         OBTAIN_DEVLOCK( dev );
         {
+            /* All explicit, pooled, grouped and LAN claims pass here. */
+#if defined(__APPLE__)
+            if (sysblk.fmhost_quarantine && dev->devnum == sysblk.fmhost_quarantine &&
+                SSID_TO_LCSS(dev->ssid) == 0 &&
+                __atomic_load_n(&sysblk.fmhost_quarantined, __ATOMIC_ACQUIRE))
+            {
+                RELEASE_DEVLOCK( dev );
+                continue;
+            }
+#endif
             /* Test for available device */
             if (dev->connected != 0)
             {

@@ -991,6 +991,29 @@ int     rc, maxprio, minprio;
     /* Clear the system configuration block (SYSBLK) to zero */
     memset( &sysblk, 0, sizeof( SYSBLK ) );
 
+#if defined(__APPLE__)
+    /* Read once, before any listener starts. Never run an opted-in trial
+       with an ambiguous address or missing supervisor observations. */
+    const char* target = getenv("FMHOST_TERMINAL_QUARANTINE");
+    if (target)
+    {
+        const char* direct = getenv("FMHOST_DIRECT_TSO");
+        const char* bindings = getenv("FMHOST_TERMINAL_BINDINGS");
+        const char* detach = getenv("FMHOST_TERMINAL_DISCONNECTS");
+        const char* stamps = getenv("FMHOST_TIMESTAMPED_CONSOLE");
+        if (strlen(target) != 4 || strncmp(target, "00C", 3) != 0 ||
+            target[3] < '0' || target[3] > '6' ||
+            !direct || strcmp(direct, "1") || !bindings || strcmp(bindings, "1") ||
+            !detach || strcmp(detach, "1") || !stamps || strcmp(stamps, "1") ||
+            isatty(STDOUT_FILENO) || isatty(STDERR_FILENO))
+        {
+            fprintf(stderr, "Invalid terminal quarantine configuration\n");
+            return 1;
+        }
+        sysblk.fmhost_quarantine = 0x00C0 + (target[3] - '0');
+    }
+#endif
+
     /* Restore saved minprio/maxprio into SYSBLK */
     sysblk.minprio = minprio;
     sysblk.maxprio = maxprio;
