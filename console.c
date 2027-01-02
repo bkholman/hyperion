@@ -775,12 +775,31 @@ static void  disconnect_console_device( DEVBLK* dev )
        making the device available. The latch survives device replacement
        and applies even when no local binding frame was possible. */
     BYTE expected = FM_GATE_OPEN;
-    const bool fence = sysblk.fmhost_recovery != FM_RECOVERY_CLAIM &&
+    bool fence = sysblk.fmhost_recovery != FM_RECOVERY_CLAIM &&
         sysblk.fmhost_quarantine && dev->connected && dev->tn &&
         dev->devtype == 0x3270 && SSID_TO_LCSS(dev->ssid) == 0 &&
         dev->devnum == sysblk.fmhost_quarantine &&
         __atomic_compare_exchange_n(&sysblk.fmhost_quarantined, &expected,
             FM_GATE_HELD, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    /* No new client may acquire this slot between disconnect and
+       supervisor release. Replacement invalidates release evidence. */
+    U64 binding = 0;
+    if (sysblk.fmhost_recovery == FM_RECOVERY_BOUND && dev->connected &&
+        dev->tn && dev->tn->fmhost_term.phase == FM_TERM_PROMPT &&
+        dev->tn->fmhost_term.binding && dev->tn->fmhost_connection &&
+        dev->tn->fmhost_detach_device == dev->devnum && dev->devtype == 0x3270 &&
+        SSID_TO_LCSS(dev->ssid) == 0 && dev->devnum >= FM_TERM_FIRST &&
+        dev->devnum < FM_TERM_FIRST + FM_TERM_COUNT)
+    {
+        U64* gate = &sysblk.fmhost_generation[dev->devnum - FM_TERM_FIRST];
+        U64 open = dev->tn->fmhost_accepted[dev->devnum - FM_TERM_FIRST];
+        if (!(open & 1) && __atomic_compare_exchange_n(gate, &open, open + 1,
+                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            binding = dev->tn->fmhost_term.binding;
+            fence = true;
+        }
+    }
 #endif
     dev->connected =  0;
     dev->fd        = -1;
@@ -805,6 +824,12 @@ static void  disconnect_console_device( DEVBLK* dev )
             if (sysblk.fmhost_recovery && token == dev->fmhost_first_token &&
                 bound == sysblk.fmhost_quarantine && !dev->fmhost_detach_ticks)
                 dev->fmhost_detach_ticks = ticks;
+            if (binding)
+            {
+                dev->fmhost_first_token = token;
+                dev->fmhost_detach_ticks = ticks;
+                LOGMSG("FMHOST32707 %04X %"PRIu32" %"PRIu64"\n", bound, token, binding);
+            }
             LOGMSG("FMHOST32704 %04X %"PRIu32" %"PRIu64"\n", bound, token, ticks);
             if (fence)
                 LOGMSG("FMHOST32705 %04X %"PRIu32"\n", bound, token);
@@ -888,6 +913,7 @@ static int  loc3270_init_handler( DEVBLK* dev, int argc, char* argv[] )
 #if defined(__APPLE__)
     dev->fmhost_first_token = 0;
     dev->fmhost_detach_ticks = 0;
+    if (dev->tn) dev->tn->fmhost_term.phase = FM_TERM_OFF;
 #endif
 
     /* Close the existing file in case we're re-initialising */
@@ -2682,7 +2708,10 @@ BYTE    buf[ BUFLEN_3270 ];             /* Temporary recv() buffer   */
     CONDEBUG2( HHC90501, "D", dev->tn->clientid, rc );
     DUMPBUF(   HHC90501, buf, rc, 1 );
 
-    /* Pass received bytes to libtelnet for processing */
+    /* Every byte after the prompt cancels recovery before parsing. */
+#if defined(__APPLE__)
+    fm_term_receive(&dev->tn->fmhost_term, buf, (size_t)rc);
+#endif
     telnet_recv( dev->tn->ctl, buf, rc );
 
     /* Check results for any errors */
@@ -2700,6 +2729,9 @@ BYTE    buf[ BUFLEN_3270 ];             /* Temporary recv() buffer   */
     if (!dev->tn->got_eor)
         return 0;
 
+#if defined(__APPLE__)
+    fm_term_record(&dev->tn->fmhost_term, dev->buf, dev->rlen3270);
+#endif
     /* Set the read pending indicator and return attention status */
     dev->readpending = 1;
     return (CSW_ATTN);
@@ -3147,6 +3179,24 @@ size_t                  logoheight;     /* Logo file number of lines */
         {
             /* All explicit, pooled, grouped and LAN claims pass here. */
 #if defined(__APPLE__)
+            if (sysblk.fmhost_recovery == FM_RECOVERY_BOUND &&
+                SSID_TO_LCSS(dev->ssid) == 0 && dev->devnum >= FM_TERM_FIRST &&
+                dev->devnum < FM_TERM_FIRST + FM_TERM_COUNT)
+            {
+                const unsigned slot_index = dev->devnum - FM_TERM_FIRST;
+                const U64 generation = __atomic_load_n(&sysblk.fmhost_generation[slot_index],
+                                                       __ATOMIC_ACQUIRE);
+                if (!dev->allocated || !fm_term_admit(tn->fmhost_accepted[slot_index], generation))
+                {
+                    RELEASE_DEVLOCK(dev);
+                    continue;
+                }
+                if (!dev->connected)
+                {
+                    dev->fmhost_first_token = 0;
+                    dev->fmhost_detach_ticks = 0;
+                }
+            }
             if (sysblk.fmhost_quarantine && dev->devnum == sysblk.fmhost_quarantine &&
                 SSID_TO_LCSS(dev->ssid) == 0)
             {
@@ -3333,7 +3383,11 @@ size_t                  logoheight;     /* Logo file number of lines */
            TCP connection, even if a local port is later reused. */
         const char* bindings = getenv("FMHOST_TERMINAL_BINDINGS");
         const unsigned int peer_port = ntohs( client.sin_port );
-        if (local_peer && peer_port != 0 && bindings && strcmp(bindings, "1") == 0)
+        const bool local_binding = local_peer && !tn->fmhost_lan && peer_port != 0 &&
+            bindings && strcmp(bindings, "1") == 0;
+        const bool managed_binding = sysblk.fmhost_recovery == FM_RECOVERY_BOUND &&
+            (local_binding || tn->fmhost_lan);
+        if (local_binding || managed_binding)
         {
             const char* detach = getenv("FMHOST_TERMINAL_DISCONNECTS");
             const bool observe = detach && strcmp(detach, "1") == 0;
@@ -3346,11 +3400,17 @@ size_t                  logoheight;     /* Logo file number of lines */
                     free(clientip);
                     return NULL;
                 }
-                if (!tn->fmhost_lan && tn->fmhost_connection && fmhost_vtam_user_device(dev))
+                if ((!tn->fmhost_lan || managed_binding) && tn->fmhost_connection && fmhost_vtam_user_device(dev))
                     tn->fmhost_detach_device = dev->devnum;
             }
-            LOGMSG("FMHOST32703 %04X %"PRIu32" %u %"PRIu64"\nFMHOST32701 %04X %"PRIu32"\n",
-                   dev->devnum, tn->fmhost_connection, peer_port, mach_continuous_time(),
+            const U64 stamp = mach_continuous_time();
+            if (managed_binding && observe && tn->fmhost_detach_device)
+                tn->fmhost_term.binding = stamp;
+            if (!local_binding)
+                LOGMSG("FMHOST32701 %04X %"PRIu32"\n", dev->devnum, tn->fmhost_connection);
+            else
+                LOGMSG("FMHOST32703 %04X %"PRIu32" %u %"PRIu64"\nFMHOST32701 %04X %"PRIu32"\n",
+                   dev->devnum, tn->fmhost_connection, peer_port, (uint64_t)stamp,
                    dev->devnum, tn->fmhost_connection);
             if (observe)
                 RELEASE_DEVLOCK(dev);
@@ -3834,6 +3894,10 @@ int prev_rlen3270;
             || (lsock >= 0 && FD_ISSET(lsock, &readset)))
         {
 #if defined(__APPLE__)
+            U64 accepted[FM_TERM_COUNT] = {0};
+            if (sysblk.fmhost_recovery == FM_RECOVERY_BOUND)
+                for (unsigned j = 0; j < FM_TERM_COUNT; ++j)
+                    accepted[j] = __atomic_load_n(&sysblk.fmhost_generation[j], __ATOMIC_ACQUIRE);
             const bool after_release = sysblk.fmhost_recovery &&
                 __atomic_load_n(&sysblk.fmhost_quarantined, __ATOMIC_ACQUIRE) == FM_GATE_RELEASED;
 #endif
@@ -3921,6 +3985,13 @@ int prev_rlen3270;
                 tn->sysg  = sysg;
                 tn->fmhost_lan = lan_client;
 #if defined(__APPLE__)
+                if (sysblk.fmhost_recovery == FM_RECOVERY_BOUND && clid == UINT32_MAX)
+                {
+                    free(tn);
+                    telnet_closesocket(csock);
+                    continue;
+                }
+                memcpy(tn->fmhost_accepted, accepted, sizeof accepted);
                 tn->fmhost_after_release = after_release;
 #endif
                 tn->fmhost_connection = ++clid;
@@ -4316,6 +4387,8 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
         OBTAIN_DEVLOCK(dev);
         bool waiting_vtam = dev->tn && dev->tn->fmhost_waiting_vtam;
 #if defined(__APPLE__)
+        const U32 observed_token = dev->tn && dev->tn->fmhost_term.phase ?
+            dev->tn->fmhost_connection : 0;
         uint64_t delivery_start = 0;
         U32 delivery_token = 0;
         if (dev->tn && dev->tn->fmhost_delivery.start &&
@@ -4417,6 +4490,14 @@ BYTE            buf[BUFLEN_3270];       /* tn3270 write buffer       */
         else
             *unitstat = CSW_CE | CSW_DE;
 #if defined(__APPLE__)
+        if (observed_token)
+        {
+            OBTAIN_DEVLOCK(dev);
+            if (dev->connected && dev->tn && dev->tn->fmhost_connection == observed_token)
+                fm_term_write(&dev->tn->fmhost_term, buf, len,
+                    delivery_ok && !((flags | chained) & CCW_FLAGS_CD) && !*residual);
+            RELEASE_DEVLOCK(dev);
+        }
         /* Keep the send outcome and the assigned device status together.
            A disconnect or a different observation epoch cancels both. */
         if (delivery_start)

@@ -655,8 +655,9 @@ enum OPERATION_MODE
 /*-------------------------------------------------------------------*/
 #if defined(__APPLE__)
 #include "fmhost_tso_queue.h"
+#include "fmhost_terminal.h"
 enum { FM_GATE_OPEN, FM_GATE_HELD, FM_GATE_RELEASED };
-enum { FM_RECOVERY_OFF, FM_RECOVERY_AUTO, FM_RECOVERY_CLAIM };
+enum { FM_RECOVERY_OFF, FM_RECOVERY_AUTO, FM_RECOVERY_CLAIM, FM_RECOVERY_BOUND };
 #endif
 struct SYSBLK {
 #define HDL_NAME_SYSBLK   "SYSBLK"
@@ -1227,6 +1228,7 @@ atomic_update64( &sysblk.txf_stats[ contran ? 1 : 0 ].txf_ ## ctr, +1 )
         U16     fmhost_quarantine;      /* Diagnostic LCSS 0 address */
         BYTE    fmhost_quarantined;     /* Atomic admission state   */
         BYTE    fmhost_recovery;        /* Optional one-shot mode   */
+        U64     fmhost_generation[FM_TERM_COUNT]; /* Atomic per-seat epochs */
         BYTE    fmhost_first_used;      /* Never reset in process   */
 #endif
 
@@ -1362,6 +1364,8 @@ struct TELNET {
         U32     fmhost_connection;     /* Local supervisor token    */
 #if defined(__APPLE__)
         U16     fmhost_detach_device;  /* Bound display, zero if off */
+        U64     fmhost_accepted[FM_TERM_COUNT];
+        FM_TERM fmhost_term;
         bool    fmhost_after_release;  /* Accepted after release     */
 #endif
 };

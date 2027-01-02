@@ -996,26 +996,28 @@ int     rc, maxprio, minprio;
        with an ambiguous address or missing supervisor observations. */
     const char* target = getenv("FMHOST_TERMINAL_QUARANTINE");
     const char* recovery = getenv("FMHOST_TERMINAL_RECOVERY");
+    const bool bound = recovery && !strcmp(recovery, "BOUND");
     if (recovery)
     {
         const char* inspection = getenv("FMHOST_PROCESSOR_INSPECTION");
-        if (!target || !inspection || strcmp(inspection, "1") ||
-            (strcmp(recovery, "AUTO") && strcmp(recovery, "CLAIM")))
+        if (!inspection || strcmp(inspection, "1") ||
+            (bound ? target != NULL : (!target ||
+                (strcmp(recovery, "AUTO") && strcmp(recovery, "CLAIM")))))
         {
             fprintf(stderr, "Invalid terminal recovery configuration\n");
             return 1;
         }
-        sysblk.fmhost_recovery = !strcmp(recovery, "AUTO") ?
-            FM_RECOVERY_AUTO : FM_RECOVERY_CLAIM;
+        sysblk.fmhost_recovery = bound ? FM_RECOVERY_BOUND :
+            (!strcmp(recovery, "AUTO") ? FM_RECOVERY_AUTO : FM_RECOVERY_CLAIM);
     }
-    if (target)
+    if (target || bound)
     {
         const char* direct = getenv("FMHOST_DIRECT_TSO");
         const char* bindings = getenv("FMHOST_TERMINAL_BINDINGS");
         const char* detach = getenv("FMHOST_TERMINAL_DISCONNECTS");
         const char* stamps = getenv("FMHOST_TIMESTAMPED_CONSOLE");
-        if (strlen(target) != 4 || strncmp(target, "00C", 3) != 0 ||
-            target[3] < '0' || target[3] > '6' ||
+        if ((!bound && (strlen(target) != 4 || strncmp(target, "00C", 3) != 0 ||
+            target[3] < '0' || target[3] > '6')) ||
             !direct || strcmp(direct, "1") || !bindings || strcmp(bindings, "1") ||
             !detach || strcmp(detach, "1") || !stamps || strcmp(stamps, "1") ||
             isatty(STDOUT_FILENO) || isatty(STDERR_FILENO))
@@ -1023,7 +1025,7 @@ int     rc, maxprio, minprio;
             fprintf(stderr, "Invalid terminal quarantine configuration\n");
             return 1;
         }
-        sysblk.fmhost_quarantine = 0x00C0 + (target[3] - '0');
+        if (target) sysblk.fmhost_quarantine = 0x00C0 + (target[3] - '0');
     }
 #endif
 

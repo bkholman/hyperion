@@ -1512,6 +1512,12 @@ DEVBLK *dev;                            /* -> Device block           */
     /* Neither a recycled device block nor a rename inherits a witness. */
     dev->fmhost_first_token = 0;
     dev->fmhost_detach_ticks = 0;
+    if (dev->tn && dev->console && dev->devtype == 0x3270)
+    {
+        dev->tn->fmhost_term.phase = FM_TERM_OFF;
+        dev->tn->fmhost_term.binding = 0;
+        dev->tn->fmhost_detach_device = 0;
+    }
 #endif
     dev->devnum = newdevn;
 

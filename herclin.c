@@ -191,7 +191,31 @@ static bool fmhost_recover_terminal(const char* command)
         !fmhost_decimal(&p, UINT64_MAX, &ticks) || *p)
         return true;
 
-    if (sysblk.fmhost_recovery && sysblk.fmhost_quarantine == address &&
+    if (sysblk.fmhost_recovery == FM_RECOVERY_BOUND && !claim)
+    {
+        obtain_lock(&sysblk.config);
+        DEVBLK* dev = find_device_by_devnum(0, address);
+        if (dev)
+        {
+            OBTAIN_DEVLOCK(dev);
+            U64* gate = &sysblk.fmhost_generation[address - FM_TERM_FIRST];
+            U64 held = __atomic_load_n(gate, __ATOMIC_ACQUIRE);
+            if ((held & 1) && held != UINT64_MAX && dev->allocated && dev->console &&
+                dev->devtype == 0x3270 && SSID_TO_LCSS(dev->ssid) == 0 &&
+                dev->devnum == address && !dev->connected && !dev->tn && dev->fd == -1 &&
+                dev->fmhost_first_token == token && dev->fmhost_detach_ticks == ticks &&
+                __atomic_compare_exchange_n(gate, &held, held + 1, false,
+                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            {
+                dev->fmhost_first_token = 0;
+                dev->fmhost_detach_ticks = 0;
+                ok = true;
+            }
+            RELEASE_DEVLOCK(dev);
+        }
+        release_lock(&sysblk.config);
+    }
+    else if (sysblk.fmhost_recovery && sysblk.fmhost_quarantine == address &&
         (!claim || sysblk.fmhost_recovery == FM_RECOVERY_CLAIM))
     {
         obtain_lock(&sysblk.config);
@@ -259,6 +283,11 @@ static bool fmhost_vtam_terminal(const char* command, COMMANDHANDLER process_com
                 begin = true;
             else if (strcmp(action, "OPEN") == 0)
             {
+#if defined(__APPLE__)
+                if (sysblk.fmhost_recovery == FM_RECOVERY_BOUND &&
+                    terminal->fmhost_term.binding && terminal->fmhost_detach_device == address)
+                    terminal->fmhost_term.phase = FM_TERM_NEW;
+#endif
                 terminal->fmhost_waiting_vtam = false;
                 activate = true;
             }
